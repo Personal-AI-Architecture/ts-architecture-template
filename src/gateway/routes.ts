@@ -20,6 +20,7 @@ import { contextCost, DEFAULT_CONTEXT_LIMITS, modelLimit, selectCompleteTurns, t
 import { AuditUnavailableError, emitAuditLog } from "../types/audit";
 import { toErrorDiagnostics, toSafeClientMessage } from "../types/safety";
 import { GatewayConversationNotFoundError, type GatewayConversationStore, type GatewayTurnOutcome } from "./conversation-store";
+import { createTurnQueue, releaseOnStreamEnd } from "./turn-queue";
 
 export interface GatewayAgentLoopHandlerRequest {
   method: string;
@@ -361,6 +362,7 @@ export function createGatewayRoutes(config: GatewayRoutesConfig): GatewayRoutes 
   if (!config?.agent_loop_handler) {
     throw new Error("Gateway routes require an Agent Loop handler.");
   }
+  const turns = createTurnQueue();
 
   async function routeMessage(
     request: GatewayRouteRequest,
@@ -392,7 +394,35 @@ export function createGatewayRoutes(config: GatewayRoutesConfig): GatewayRoutes 
       return createJsonResponse(403, { code: "auth_error", message: "The active turn was cancelled." });
     }
 
-    const requestMetadata = parsed.value.metadata ?? {};
+    let release = requestedConversationId ? await turns.acquire(requestedConversationId, request.signal) : undefined;
+    try {
+      if (request.signal?.aborted) {
+        return createJsonResponse(403, { code: "auth_error", message: "The active turn was cancelled." });
+      }
+      if (requestedConversationId && !release) {
+        return createJsonResponse(409, { code: "queue_full", message: "This conversation already has pending turns." });
+      }
+      const response = await prepareMessage(request, parsed.value, actorHeaders, requestedConversationId, (id) => {
+        release = turns.reserve(id);
+      });
+      if (response.stream && release) {
+        response.stream = releaseOnStreamEnd(response.stream, release, request.signal);
+        release = undefined;
+      }
+      return response;
+    } finally {
+      release?.();
+    }
+  }
+
+  async function prepareMessage(
+    request: GatewayRouteRequest,
+    parsed: GatewayPublicMessageRequest,
+    actorHeaders: AgentLoopActorHeaders,
+    requestedConversationId: string | undefined,
+    reserveNew: (conversationId: string) => void
+  ): Promise<GatewayRouteResponse> {
+    const requestMetadata = parsed.metadata ?? {};
     let selectedModel: string;
     let selectedProvider: string;
     let disclosureHeaders: Record<string, string> = {};
@@ -431,7 +461,7 @@ export function createGatewayRoutes(config: GatewayRoutesConfig): GatewayRoutes 
     const correlationId = request.auth_context?.correlation_id ?? toCorrelationId(requestMetadata);
     const actorId = actorHeaders["X-Actor-ID"];
     const contextTools = config.context_tools ?? [];
-    if (contextCost([{ role: "user", content: parsed.value.content }], contextTools) > limit) {
+    if (contextCost([{ role: "user", content: parsed.content }], contextTools) > limit) {
       return createJsonResponse(422, {
         code: "context_overflow",
         message: "Current message exceeds the selected model context window."
@@ -451,7 +481,7 @@ export function createGatewayRoutes(config: GatewayRoutesConfig): GatewayRoutes 
     try {
       request.signal?.throwIfAborted();
       turn = await config.conversation_store.startTurn(
-        requestedConversationId, parsed.value.content, parsed.value.metadata, request.signal
+        requestedConversationId, parsed.content, parsed.metadata, request.signal, reserveNew
       );
     } catch (error) {
       if (request.signal?.aborted) {

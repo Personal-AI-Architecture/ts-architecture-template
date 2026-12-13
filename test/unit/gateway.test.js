@@ -274,7 +274,7 @@ test("gateway supports appending to existing conversations using canonical route
   });
 });
 
-test("gateway excludes unfinished historical turns and keeps out-of-order replies with the correct request", async () => {
+test("gateway queues same-conversation turns in order and excludes unfinished history", async () => {
   await withTempMemoryRoot(async (memoryRoot) => {
     const memory = await createMemoryTools({ memory_root: memoryRoot });
     const store = createGatewayConversationStore({ memory });
@@ -293,23 +293,33 @@ test("gateway excludes unfinished historical turns and keeps out-of-order replie
     const routes = createGatewayRoutes({ conversation_store: store, agent_loop_handler: handler.handler });
     const path = `/conversations/${conversationId}`;
     const headers = { "X-Actor-ID": "owner", "X-Actor-Permissions": "*" };
-    const post = (text, metadata) => routes.handle({
-      method: "POST", path: path + "/messages", headers, body: { content: [{ type: "text", text }], metadata }
+    const post = (text, metadata, signal) => routes.handle({
+      method: "POST", path: path + "/messages", headers, signal, body: { content: [{ type: "text", text }], metadata }
     });
     const first = await post("First open request", { view: "first" });
-    const second = await post("Second open request", { view: "second" });
-    const secondEvents = await collectEvents(second.stream);
+    const cancellation = new AbortController();
+    const abandoned = post("Cancelled while queued", {}, cancellation.signal);
+    const secondTurn = post("Second open request", { view: "second" });
+    cancellation.abort();
+    assert.equal((await abandoned).body.code, "auth_error");
+    const whileQueued = await routes.handle({ method: "GET", path, headers });
+    assert.equal(whileQueued.body.messages.at(-1).content[0].text, "First open request");
     const firstEvents = await collectEvents(first.stream);
+    const secondEvents = await collectEvents((await secondTurn).stream);
     assert.equal(secondEvents.at(-1).event, "done");
     assert.equal(firstEvents.at(-1).event, "done");
-    for (const [index, text] of ["Second open request", "First open request"].entries()) {
-      assert.deepEqual(handler.calls[index].body.messages, [
-        { role: "user", content: "Legacy complete question" },
-        { role: "assistant", content: "Legacy complete reply" },
-        { role: "user", content: [{ type: "text", text }] }
-      ]);
-    }
-    assert.equal(secondEvents[0].data.omitted_turn_count, 3);
+    const initialHistory = [
+      { role: "user", content: "Legacy complete question" },
+      { role: "assistant", content: "Legacy complete reply" },
+      { role: "user", content: [{ type: "text", text: "First open request" }] }
+    ];
+    assert.deepEqual(handler.calls[0].body.messages, initialHistory);
+    assert.deepEqual(handler.calls[1].body.messages, [
+      ...initialHistory,
+      { role: "assistant", content: [{ type: "text", text: "Reply to First open request" }] },
+      { role: "user", content: [{ type: "text", text: "Second open request" }] }
+    ]);
+    assert.equal(secondEvents[0].data.omitted_turn_count, 2);
 
     const reopened = createGatewayConversationStore({ memory: await createMemoryTools({ memory_root: memoryRoot }) });
     const { messages } = await reopened.getConversationDetail(conversationId);
