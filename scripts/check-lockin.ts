@@ -112,7 +112,7 @@ function checkAgentLoopUsesConfiguredTools(agentLoopSource, errors) {
     errors.push("Agent loop must derive tool list from configured tools.");
   }
 
-  if (!/toModelRequest\(messages,\s*configuredTools,\s*request\.model,\s*request\.provider\)/.test(agentLoopSource)) {
+  if (!/toModelRequest\(messages,\s*configuredTools,\s*request\.model,\s*request\.provider,\s*contextData\)/.test(agentLoopSource)) {
     errors.push("Agent loop must send configured tools to model adapter.");
   }
 

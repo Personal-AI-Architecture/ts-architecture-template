@@ -99,6 +99,7 @@ export interface AuthExportPayload {
 export interface AuthProviderConfig {
   state_root: string;
   auth_mode?: string;
+  owner_actor_id?: string;
   seed_actors?: AuthSeedActor[];
   policies?: AuthPolicyRule[];
 }
@@ -424,7 +425,15 @@ export async function createAuthProvider(config: AuthProviderConfig): Promise<Au
   }
 
   const authMode = normalizeAuthMode(config.auth_mode);
+  const ownerActorId = config.owner_actor_id?.trim();
+  if (config.owner_actor_id !== undefined && (!ownerActorId || authMode !== "enforced")) {
+    throw new Error("Owner-only authentication requires an owner ID and enforced Auth.");
+  }
   const state = await loadOrInitializeState(config);
+
+  function canAuthenticate(actor: PersistedAuthActor): boolean {
+    return !actor.disabled && (ownerActorId === undefined || actor.actor_id === ownerActorId);
+  }
 
   async function authenticate(request: AuthRequest): Promise<AuthActor | null> {
     if (authMode === DISABLED_MODE) {
@@ -456,7 +465,7 @@ export async function createAuthProvider(config: AuthProviderConfig): Promise<Au
 
     const tokenDigest = hashToken(token);
     const actor = state.actors.find(
-      (candidate) => !candidate.disabled && candidate.token_digest === tokenDigest
+      (candidate) => canAuthenticate(candidate) && candidate.token_digest === tokenDigest
     );
 
     if (!actor) {
@@ -488,7 +497,7 @@ export async function createAuthProvider(config: AuthProviderConfig): Promise<Au
     }
 
     const actor = state.actors.find(
-      (candidate) => !candidate.disabled && candidate.actor_id === normalized
+      (candidate) => canAuthenticate(candidate) && candidate.actor_id === normalized
     );
 
     return actor ? toAuthActor(actor) : null;
@@ -500,7 +509,7 @@ export async function createAuthProvider(config: AuthProviderConfig): Promise<Au
   ): Promise<AuthorizationResult> {
     const required = requiredPermissionsForAccess(state.policies, access);
 
-    if (!actor) {
+    if (!actor || (ownerActorId !== undefined && actor.actor_id !== ownerActorId)) {
       const deniedResult = {
         actor_id: null,
         resource: access.resource,

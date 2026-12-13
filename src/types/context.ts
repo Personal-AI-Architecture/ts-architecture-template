@@ -1,4 +1,4 @@
-import { type CanonicalMessage, type ToolDefinition } from "./contracts";
+import { type CanonicalMessage, type ContentPart, type ToolDefinition } from "./contracts";
 
 export type ContextLimits = Record<string, Record<string, number>>;
 
@@ -10,8 +10,8 @@ export function modelLimit(limits: ContextLimits, provider: string, model: strin
 }
 
 /** UTF-8 bytes conservatively upper-bound ordinary token counts. */
-export function contextCost(messages: CanonicalMessage[], tools: ToolDefinition[] = []): number {
-  return new TextEncoder().encode(JSON.stringify({ messages, tools })).length + 384;
+export function contextCost(messages: CanonicalMessage[], tools: ToolDefinition[] = [], contextData?: ContentPart[]): number {
+  return new TextEncoder().encode(JSON.stringify({ messages, tools, context_data: contextData })).length + 384;
 }
 
 export function selectCompleteTurns(

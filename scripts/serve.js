@@ -17,6 +17,7 @@ const { createAuthMiddleware } = require('../src/auth/middleware.ts');
 
 const MAX_REQUEST_BYTES = 1024 * 1024;
 const MAX_DRAIN_BYTES = 4 * 1024 * 1024;
+const OWNER_ACTOR_ID = 'local-owner';
 
 function sendJson(response, status, value) {
   response.writeHead(status, { 'Content-Type': 'application/json' });
@@ -95,7 +96,8 @@ async function main() {
   const authProvider = await createAuthProvider({
     state_root: process.env.PAA_AUTH_STATE_ROOT || `${runtime.memory_root}-auth`,
     auth_mode: runtime.auth_mode,
-    seed_actors: [{ actor_id: 'local-owner', token, permissions: ['*'] }]
+    owner_actor_id: OWNER_ACTOR_ID,
+    seed_actors: [{ actor_id: OWNER_ACTOR_ID, token, permissions: ['*'] }]
   });
   const authenticate = createAuthMiddleware({ provider: authProvider, default_protected: true });
   const host = process.env.PAA_HOST || '127.0.0.1';

@@ -56,8 +56,8 @@ Read prompts/0X-NAME.md and start the step.
 
 ```
 Context: the template repo we have open.
-Reference: the `personal-ai-architecture` repo on disk separately —
-ask the user for the path if you don't already know it.
+Reference: the PAA source repository, `the-architecture`, at the commit
+recorded in `paa.lock.json`. Locate the local checkout or ask for its path.
 At no point should we drift from the architecture.
 Always match against the reference.
 ```

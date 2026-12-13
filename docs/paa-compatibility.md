@@ -1,7 +1,7 @@
 # PAA Compatibility Policy
 
-This template is pinned to the Personal AI Architecture contract source at
-commit `47d6471a8307fa59a83c58dd635820b0cb0965b6`. The pin is recorded in
+This template is pinned to [Personal AI Architecture v1.1](https://github.com/Personal-AI-Architecture/the-architecture/tree/v1.1)
+at commit `04023c53ed09b60280e68b6ee3401a82ec649dfc`. The pin is recorded in
 [`paa.lock.json`](../paa.lock.json), and the exact contract files are vendored
 under [`vendor/paa-contracts/`](../vendor/paa-contracts/).
 
@@ -39,6 +39,12 @@ Extensions must not change the pinned PAA contract files. Any new extension
 requires a new entry here, a compatibility test, and an explicit removal or
 versioning policy.
 
+## v1.1 starter behavior
+
+- The Agent Loop sends derived history summaries as Model API `context_data` and includes them in the context budget. The OpenAI-compatible adapter carries them in a labelled data message with fixed guidance about its trust level. Software still makes authorization decisions.
+- The HTTP starter authenticates the configured local owner's credential. Other stored actor records remain available for export. The starter does not provision external identities or activate imported grants.
+- The starter resolves tool approvals through local policy. The public `POST /approvals/{request_id}/decision` operation applies when an implementation offers pending approvals that clients can decide.
+
 ## Verification
 
 ```bash
@@ -47,12 +53,10 @@ npm run check:conformance
 npm run acceptance:check
 ```
 
-The upstream PAA repository currently publishes its four conformance categories
-as implementation-agnostic test specifications rather than executable scripts.
-The template's `check:conformance` suite is the executable reference gate for
-those categories here: contract/pin checks, swap and boundary checks, and the
-template conformance tests run before acceptance.
+Use the [PAA v1.1 acceptance and proof routes](https://github.com/Personal-AI-Architecture/the-architecture/blob/v1.1/conformance/acceptance-criteria.md)
+to evaluate full implementations. The template's checks exercise its contract
+mirrors, component boundaries, configuration-driven swaps, and bounded starter
+scenarios.
 
-CI also runs `npm run check:paa:remote`, which fails when the PAA `main` branch
-moves beyond the pinned commit. That forces an intentional pin review before
-upstream contract changes can enter the template.
+CI also runs `npm run check:paa:remote`, which fails when a pinned contract's
+contents differ from upstream PAA `main`.

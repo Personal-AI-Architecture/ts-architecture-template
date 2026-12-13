@@ -41,6 +41,27 @@ async function withTempRoot(run) {
   }
 }
 
+test("owner-only starter authentication requires the owner's credential and excludes other persisted identities", async () => {
+  await withTempRoot(async (stateRoot) => {
+    const config = {
+      state_root: stateRoot,
+      seed_actors: [
+        { actor_id: "local-owner", token: "owner-test-token", permissions: ["*"] },
+        { actor_id: "other-human", token: "other-test-token", permissions: ["*"] }
+      ]
+    };
+    await createAuthProvider(config);
+    const ownerOnly = await createAuthProvider({ ...config, owner_actor_id: "local-owner" });
+    const identityHeader = { "X-Actor-ID": "local-owner" };
+    assert.equal(await ownerOnly.authenticate({ headers: identityHeader }), null);
+    assert.equal(await ownerOnly.authenticate({ headers: { ...identityHeader, authorization: "Bearer other-test-token" } }), null);
+    assert.equal(await ownerOnly.findActor("other-human"), null);
+    const owner = await ownerOnly.authenticate({ headers: { authorization: "Bearer owner-test-token" } });
+    assert.equal(owner?.actor_id, "local-owner");
+    assert.equal((await ownerOnly.exportState()).actors.length, 2);
+  });
+});
+
 test("auth middleware rejects unauthenticated protected requests", async () => {
   await withTempRoot(async (stateRoot) => {
     const provider = await createAuthProvider({
