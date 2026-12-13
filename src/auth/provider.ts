@@ -1,24 +1,13 @@
-declare const require: (id: string) => any;
-
-const fs = require("fs").promises as {
-  mkdir(path: string, options?: { recursive?: boolean }): Promise<void>;
-  readFile(path: string, encoding?: string): Promise<string>;
-  writeFile(path: string, data: string, encoding?: string): Promise<void>;
-};
-const path = require("path") as {
-  join(...parts: string[]): string;
-};
-const crypto = require("crypto") as {
-  createHash(algorithm: string): {
-    update(value: string, encoding?: string): { digest(encoding: string): string };
-  };
-};
-
-import { type AgentLoopActorHeaders } from "../types/contracts";
-import { emitAuditLog } from "../types/audit";
+import * as crypto from "node:crypto";
+import { promises as fs } from "node:fs";
+import * as path from "node:path";
+import { type AgentLoopActorHeaders, type AuthContext } from "../types/contracts";
+import { emitAuditLog, type StructuredAuditRecord } from "../types/audit";
+import { combineAbortSignals } from "../types/cancellation";
 
 export interface AuthRequest {
   headers?: Record<string, string | string[] | undefined>;
+  correlation_id?: string;
 }
 
 export interface AuthorizationRequest {
@@ -41,6 +30,12 @@ export interface AuthPolicyRule {
   required_permissions: string[];
 }
 
+export interface AuthApprovalRule {
+  action: string;
+  target: string;
+  decision: "allow" | "deny" | "prompt";
+}
+
 interface PersistedAuthActor {
   actor_id: string;
   display_name?: string;
@@ -58,6 +53,7 @@ interface PersistedAuthState {
   updated_at: string;
   actors: PersistedAuthActor[];
   policies: AuthPolicyRule[];
+  approval_rules?: AuthApprovalRule[];
 }
 
 export interface AuthActor {
@@ -84,6 +80,7 @@ export interface AuthExportActor {
   created_at: string;
   updated_at: string;
   disabled?: boolean;
+  identity?: AuthContext["actor"];
 }
 
 export interface AuthExportPayload {
@@ -94,6 +91,8 @@ export interface AuthExportPayload {
   updated_at: string;
   actors: AuthExportActor[];
   policies: AuthPolicyRule[];
+  approval_rules: AuthApprovalRule[];
+  audit_records: StructuredAuditRecord[];
 }
 
 export interface AuthProviderConfig {
@@ -102,16 +101,38 @@ export interface AuthProviderConfig {
   owner_actor_id?: string;
   seed_actors?: AuthSeedActor[];
   policies?: AuthPolicyRule[];
+  approval_rules?: AuthApprovalRule[];
+  export_audit_records?: () => Promise<StructuredAuditRecord[]>;
+  context_ttl_ms?: number;
 }
 
 export interface AuthProvider {
   readonly auth_mode: string;
+  assertAvailable(): Promise<void>;
   authenticate(request: AuthRequest): Promise<AuthActor | null>;
   findActor(actorId: string): Promise<AuthActor | null>;
   authorize(actor: AuthActor | null, access: AuthorizationRequest): Promise<AuthorizationResult>;
+  inspectAuthorization(actorId: string, access: AuthorizationRequest): Promise<AuthorizationResult>;
   buildActorHeaders(actor: AuthActor): AgentLoopActorHeaders;
+  issueContext(actor: AuthActor, correlationId: string): AuthContext;
+  verifyContext(context: unknown): boolean;
+  authorizeContext(context: unknown, access: AuthorizationRequest): Promise<boolean>;
+  decideApproval(request: { action: string; target: string }): Promise<boolean>;
+  approvalPolicy(request: { action: string; target: string }, exact?: boolean): Promise<AuthApprovalRule["decision"] | undefined>;
+  setToolApproval(tool: string, decision: AuthApprovalRule["decision"], actor: AuthActor): Promise<void>;
+  contextSignal(context: AuthContext): AbortSignal | undefined;
+  revoke(actorId: string, requestingActor: AuthActor): Promise<boolean>;
   whoami(actor: AuthActor | null): AuthActor | null;
   exportState(): Promise<AuthExportPayload>;
+}
+
+export class AuthStateUnavailableError extends Error {
+  readonly status_code = 503;
+  readonly error_code = "auth_unavailable";
+
+  constructor() {
+    super("The authentication service is unavailable.");
+  }
 }
 
 const AUTH_DIRECTORY = "auth";
@@ -311,7 +332,10 @@ function validatePersistedState(value: unknown): PersistedAuthState {
         updated_at: typeof actor.updated_at === "string" ? actor.updated_at : nowIso(),
         disabled: Boolean(actor.disabled)
       })),
-    policies: normalizePolicyRules(candidate.policies)
+    policies: normalizePolicyRules(candidate.policies),
+    approval_rules: Array.isArray(candidate.approval_rules) ? candidate.approval_rules.filter(rule =>
+      typeof rule?.action === "string" && rule.action.length > 0 && typeof rule.target === "string" &&
+      rule.target.length > 0 && (rule.decision === "allow" || rule.decision === "deny" || rule.decision === "prompt")) : undefined
   };
 }
 
@@ -352,19 +376,45 @@ function createInitialState(config: AuthProviderConfig): PersistedAuthState {
     initialized_at: timestamp,
     updated_at: timestamp,
     actors,
-    policies
+    policies,
+    approval_rules: config.approval_rules
   };
 }
 
 async function writeState(statePath: string, state: PersistedAuthState): Promise<void> {
-  await fs.writeFile(statePath, `${JSON.stringify(state, null, 2)}\n`, "utf8");
+  const temporary = `${statePath}.${crypto.randomUUID()}.tmp`;
+  try {
+    await fs.writeFile(temporary, `${JSON.stringify(state, null, 2)}\n`, { encoding: "utf8", mode: 0o600, flag: "wx" });
+    await fs.rename(temporary, statePath);
+  } finally {
+    await fs.rm(temporary, { force: true });
+  }
+}
+
+/** Local recovery relies on owner control of Auth's state directory. */
+export async function resetOwnerLogin(root: string, ownerActorId: string, replacementToken: string): Promise<void> {
+  if (typeof replacementToken !== "string" || replacementToken.trim().length < 32) {
+    throw new Error("Recovery requires a new randomly generated owner token of at least 32 characters.");
+  }
+  const statePath = path.join(root, AUTH_DIRECTORY, AUTH_STATE_FILE);
+  const state = validatePersistedState(JSON.parse(await fs.readFile(statePath, "utf8")));
+  const actor = state.actors.find((candidate) => candidate.actor_id === ownerActorId);
+  if (!actor) throw new Error("Owner identity is missing from the saved Auth state.");
+  const digest = hashToken(replacementToken.trim());
+  if (state.actors.some((candidate) => candidate.token_digest === digest)) {
+    throw new Error("The recovery token must differ from existing login credentials.");
+  }
+  const timestamp = nowIso();
+  const replacement = { ...actor, token_digest: digest, disabled: false, updated_at: timestamp };
+  await writeState(statePath, { ...state, actors: state.actors.map((candidate) =>
+    candidate === actor ? replacement : candidate), updated_at: timestamp });
 }
 
 async function loadOrInitializeState(config: AuthProviderConfig): Promise<PersistedAuthState> {
   const authDirectory = path.join(config.state_root, AUTH_DIRECTORY);
   const statePath = path.join(authDirectory, AUTH_STATE_FILE);
 
-  await fs.mkdir(authDirectory, { recursive: true });
+  await fs.mkdir(authDirectory, { recursive: true, mode: 0o700 });
 
   try {
     const raw = await fs.readFile(statePath, "utf8");
@@ -372,7 +422,7 @@ async function loadOrInitializeState(config: AuthProviderConfig): Promise<Persis
     return validatePersistedState(parsed);
   } catch (error) {
     const reason = error instanceof Error ? error.message : String(error);
-    if (!/ENOENT/i.test(reason)) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
       throw new Error(`Unable to load auth state from ${statePath}: ${reason}`);
     }
 
@@ -425,11 +475,33 @@ export async function createAuthProvider(config: AuthProviderConfig): Promise<Au
   }
 
   const authMode = normalizeAuthMode(config.auth_mode);
+  const contextTtl = config.context_ttl_ms ?? 30 * 60 * 1000;
+  if (!Number.isSafeInteger(contextTtl) || contextTtl < 1 || contextTtl > 24 * 60 * 60 * 1000) {
+    throw new Error("Auth context expiry must be between 1 millisecond and 24 hours.");
+  }
   const ownerActorId = config.owner_actor_id?.trim();
   if (config.owner_actor_id !== undefined && (!ownerActorId || authMode !== "enforced")) {
     throw new Error("Owner-only authentication requires an owner ID and enforced Auth.");
   }
   const state = await loadOrInitializeState(config);
+  if (!state.approval_rules && config.approval_rules) {
+    state.approval_rules = config.approval_rules;
+    await writeState(path.join(config.state_root, AUTH_DIRECTORY, AUTH_STATE_FILE), state);
+  }
+  const authenticatedActors = new WeakSet<AuthActor>();
+  const issuedContexts = new WeakMap<AuthContext, AuthActor>();
+  const contextSignals = new WeakMap<AuthContext, AbortSignal>();
+  const actorSignals = new Map<string, AbortController>();
+  let pendingChange = Promise.resolve();
+
+  async function readLiveState(): Promise<PersistedAuthState> {
+    try {
+      const file = path.join(config.state_root, AUTH_DIRECTORY, AUTH_STATE_FILE);
+      return validatePersistedState(JSON.parse(await fs.readFile(file, "utf8")));
+    } catch {
+      throw new AuthStateUnavailableError();
+    }
+  }
 
   function canAuthenticate(actor: PersistedAuthActor): boolean {
     return !actor.disabled && (ownerActorId === undefined || actor.actor_id === ownerActorId);
@@ -438,6 +510,7 @@ export async function createAuthProvider(config: AuthProviderConfig): Promise<Au
   async function authenticate(request: AuthRequest): Promise<AuthActor | null> {
     if (authMode === DISABLED_MODE) {
       const actor = buildDisabledModeActor();
+      authenticatedActors.add(actor);
       emitAuditLog({
         category: "auth",
         action: "authenticate",
@@ -464,9 +537,13 @@ export async function createAuthProvider(config: AuthProviderConfig): Promise<Au
     }
 
     const tokenDigest = hashToken(token);
-    const actor = state.actors.find(
-      (candidate) => canAuthenticate(candidate) && candidate.token_digest === tokenDigest
-    );
+    const presented = Buffer.from(tokenDigest, "hex");
+    const live = await readLiveState();
+    const actor = live.actors.find((candidate) => {
+      const digest = Buffer.from(candidate.token_digest, "hex");
+      return canAuthenticate(candidate) && digest.length === presented.length
+        && crypto.timingSafeEqual(digest, presented);
+    });
 
     if (!actor) {
       emitAuditLog({
@@ -481,6 +558,7 @@ export async function createAuthProvider(config: AuthProviderConfig): Promise<Au
     }
 
     const authenticated = toAuthActor(actor);
+    authenticatedActors.add(authenticated);
     emitAuditLog({
       category: "auth",
       action: "authenticate",
@@ -496,20 +574,22 @@ export async function createAuthProvider(config: AuthProviderConfig): Promise<Au
       return null;
     }
 
-    const actor = state.actors.find(
+    const actor = (authMode === DISABLED_MODE ? state : await readLiveState()).actors.find(
       (candidate) => canAuthenticate(candidate) && candidate.actor_id === normalized
     );
 
     return actor ? toAuthActor(actor) : null;
   }
 
-  async function authorize(
+  async function evaluate(
     actor: AuthActor | null,
     access: AuthorizationRequest
   ): Promise<AuthorizationResult> {
-    const required = requiredPermissionsForAccess(state.policies, access);
+    const live = authMode === DISABLED_MODE ? state : await readLiveState();
+    const required = requiredPermissionsForAccess(live.policies, access);
+    const current = live.actors.find((record) => record.actor_id === actor?.actor_id && canAuthenticate(record));
 
-    if (!actor || (ownerActorId !== undefined && actor.actor_id !== ownerActorId)) {
+    if (!actor || (authMode !== DISABLED_MODE && !current)) {
       const deniedResult = {
         actor_id: null,
         resource: access.resource,
@@ -530,7 +610,7 @@ export async function createAuthProvider(config: AuthProviderConfig): Promise<Au
       return deniedResult;
     }
 
-    const actorPermissionSet = new Set(normalizePermissions(actor.permissions));
+    const actorPermissionSet = new Set(normalizePermissions(current?.permissions ?? actor.permissions));
     const allowed = required.some((permission) => hasPermission(actorPermissionSet, permission));
 
     const result = {
@@ -554,11 +634,141 @@ export async function createAuthProvider(config: AuthProviderConfig): Promise<Au
     return result;
   }
 
+  async function authorize(actor: AuthActor | null, access: AuthorizationRequest): Promise<AuthorizationResult> {
+    return evaluate(actor && authenticatedActors.has(actor) ? actor : null, access);
+  }
+
+  async function inspectAuthorization(actorId: string, access: AuthorizationRequest): Promise<AuthorizationResult> {
+    return evaluate(await findActor(actorId), access);
+  }
+
   function buildActorHeaders(actor: AuthActor): AgentLoopActorHeaders {
     return {
       "X-Actor-ID": actor.actor_id,
       "X-Actor-Permissions": normalizePermissions(actor.permissions).join(",")
     };
+  }
+
+  function issueContext(actor: AuthActor, correlationId: string): AuthContext {
+    if (!authenticatedActors.has(actor) || !correlationId.trim()) {
+      throw new Error("Auth context requires an authenticated actor and correlation ID.");
+    }
+    const record = state.actors.find((candidate) => candidate.actor_id === actor.actor_id);
+    const context: AuthContext = Object.freeze({
+      actor: Object.freeze({
+        id: actor.actor_id,
+        type: actor.actor_id === (ownerActorId ?? state.actors[0]?.actor_id) ? "owner" : "service",
+        display_name: actor.display_name ?? actor.actor_id,
+        status: "active",
+        created: record?.created_at ?? actor.authenticated_at
+      }),
+      authentication_id: crypto.randomUUID(),
+      authenticated_at: actor.authenticated_at,
+      expires_at: new Date(Date.now() + contextTtl).toISOString(),
+      correlation_id: correlationId
+    });
+    issuedContexts.set(context, actor);
+    return context;
+  }
+
+  function verifyContext(context: unknown): boolean {
+    if (!context || typeof context !== "object") return false;
+    const actor = issuedContexts.get(context as AuthContext);
+    return !!actor && Date.parse((context as AuthContext).expires_at ?? "") > Date.now() && (authMode === DISABLED_MODE ||
+      state.actors.some((record) => record.actor_id === actor.actor_id && canAuthenticate(record)));
+  }
+
+  async function authorizeContext(context: unknown, access: AuthorizationRequest): Promise<boolean> {
+    if (!verifyContext(context)) return false;
+    const actor = issuedContexts.get(context as AuthContext);
+    return !!actor && (await authorize(actor, access)).allowed;
+  }
+
+  async function approvalPolicy(
+    request: { action: string; target: string }, exact = false
+  ): Promise<AuthApprovalRule["decision"] | undefined> {
+    const live = await readLiveState();
+    const rule = live.approval_rules?.find(item => item.action === request.action &&
+      (item.target === request.target || (!exact && item.target.endsWith("*") &&
+        request.target.startsWith(item.target.slice(0, -1)))));
+    return rule?.decision;
+  }
+
+  async function decideApproval(request: { action: string; target: string }): Promise<boolean> {
+    return await approvalPolicy(request) === "allow";
+  }
+
+  async function setToolApproval(
+    tool: string, decision: AuthApprovalRule["decision"], requestingActor: AuthActor
+  ): Promise<void> {
+    if (!/^[A-Za-z0-9_-]{1,64}$/.test(tool) || !["allow", "deny", "prompt"].includes(decision)) {
+      throw new Error("Invalid tool approval rule.");
+    }
+    const change = pendingChange.then(async () => {
+      const live = await readLiveState();
+      const owner = ownerActorId ?? live.actors[0]?.actor_id;
+      if (!authenticatedActors.has(requestingActor) || requestingActor.actor_id !== owner ||
+          !live.actors.some(record => record.actor_id === owner && canAuthenticate(record))) {
+        throw new Error("Owner authentication required to set approval rules.");
+      }
+      const action = "tool.execute.write";
+      const approvalRules = (live.approval_rules ?? []).filter(rule =>
+        rule.action !== action || rule.target !== tool);
+      approvalRules.unshift({ action, target: tool, decision });
+      emitAuditLog({ category: "auth", action: "approval_rule_changed", outcome: "success",
+        actor_id: requestingActor.actor_id, target: tool });
+      await writeState(path.join(config.state_root, AUTH_DIRECTORY, AUTH_STATE_FILE), {
+        ...live, updated_at: nowIso(), approval_rules: approvalRules
+      });
+    });
+    pendingChange = change.then(() => undefined, () => undefined);
+    return change;
+  }
+
+  function contextSignal(context: AuthContext): AbortSignal | undefined {
+    const actor = issuedContexts.get(context);
+    if (!actor) return undefined;
+    const existing = contextSignals.get(context);
+    if (existing) return existing;
+    let controller = actorSignals.get(actor.actor_id);
+    if (!controller) {
+      controller = new AbortController();
+      if (authMode !== DISABLED_MODE && !state.actors.some(record => record.actor_id === actor.actor_id && canAuthenticate(record))) {
+        controller.abort();
+      }
+      actorSignals.set(actor.actor_id, controller);
+    }
+    const lifetime = Date.parse(context.expires_at!) - Date.now();
+    const signal = lifetime <= 0 ? AbortSignal.abort()
+      : combineAbortSignals([controller.signal, AbortSignal.timeout(lifetime)]);
+    contextSignals.set(context, signal);
+    return signal;
+  }
+
+  async function revoke(actorId: string, requestingActor: AuthActor): Promise<boolean> {
+    const change = pendingChange.then(async () => {
+      const live = await readLiveState();
+      const owner = ownerActorId ?? live.actors[0]?.actor_id;
+      if (!authenticatedActors.has(requestingActor) || requestingActor.actor_id !== owner ||
+          !live.actors.some((record) => record.actor_id === owner && canAuthenticate(record))) {
+        throw new Error("Owner authentication required to revoke an actor.");
+      }
+      const target = live.actors.find((record) => record.actor_id === actorId);
+      if (!target || target.disabled) return false;
+
+      const timestamp = nowIso();
+      const updated = { ...live, updated_at: timestamp, actors: live.actors.map((record) =>
+        record === target ? { ...record, disabled: true, updated_at: timestamp } : record) };
+      await writeState(path.join(config.state_root, AUTH_DIRECTORY, AUTH_STATE_FILE), updated);
+      state.actors = updated.actors;
+      state.updated_at = timestamp;
+      actorSignals.get(actorId)?.abort();
+      emitAuditLog({ category: "identity", action: "revoked", actor_id: requestingActor.actor_id,
+        outcome: "success", target: actorId });
+      return true;
+    });
+    pendingChange = change.then(() => undefined, () => undefined);
+    return change;
   }
 
   function whoami(actor: AuthActor | null): AuthActor | null {
@@ -576,18 +786,27 @@ export async function createAuthProvider(config: AuthProviderConfig): Promise<Au
   }
 
   async function exportState(): Promise<AuthExportPayload> {
+    const live = await readLiveState();
+    const owner = ownerActorId ?? live.actors[0]?.actor_id;
     const payload = {
       exported_at: nowIso(),
       auth_mode: authMode,
-      schema_version: state.schema_version,
-      initialized_at: state.initialized_at,
-      updated_at: state.updated_at,
-      actors: state.actors.map((record) => toSanitizedExportActor(record)),
-      policies: state.policies.map((policy) => ({
+      schema_version: live.schema_version,
+      initialized_at: live.initialized_at,
+      updated_at: live.updated_at,
+      actors: live.actors.map((record): AuthExportActor => ({
+        ...toSanitizedExportActor(record),
+        identity: { id: record.actor_id, type: record.actor_id === owner ? "owner" : "service",
+          display_name: record.display_name ?? record.actor_id, status: record.disabled ? "revoked" : "active",
+          created: record.created_at }
+      })),
+      policies: live.policies.map((policy) => ({
         resource: policy.resource,
         action: policy.action,
         required_permissions: [...policy.required_permissions]
-      }))
+      })),
+      approval_rules: live.approval_rules ?? [],
+      audit_records: await config.export_audit_records?.() ?? []
     };
     emitAuditLog({
       category: "auth",
@@ -599,10 +818,20 @@ export async function createAuthProvider(config: AuthProviderConfig): Promise<Au
 
   return {
     auth_mode: authMode,
+    async assertAvailable() { await readLiveState(); },
     authenticate,
     findActor,
     authorize,
+    inspectAuthorization,
     buildActorHeaders,
+    issueContext,
+    verifyContext,
+    authorizeContext,
+    decideApproval,
+    approvalPolicy,
+    setToolApproval,
+    contextSignal,
+    revoke,
     whoami,
     exportState
   };

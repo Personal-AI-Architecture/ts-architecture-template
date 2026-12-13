@@ -5,12 +5,15 @@ import {
   normalizeToolCall,
   normalizeToolDefinition
 } from "../types/contracts";
-import { createApprovalGate, type ApprovalEvaluation, type ApprovalGate } from "../types/approval";
+import { createApprovalGate, type ApprovalEvaluation, type ApprovalGate, type ToolApprovalEvent } from "../types/approval";
 import { emitAuditLog } from "../types/audit";
 import { toErrorDiagnostics } from "../types/safety";
 
 export interface ToolExecutionContext {
   metadata: AgentLoopRequestMetadata;
+  signal?: AbortSignal;
+  emit_approval?: (event: ToolApprovalEvent) => void;
+  load_owner_skill?: (key: string, instructions: string) => void;
 }
 
 export type ToolHandler = (
@@ -47,6 +50,8 @@ export interface ToolExecutorConfig {
   handlers?: Record<string, ToolHandler>;
   allowed_tool_sources?: string[];
   approval_gate?: ApprovalGate;
+  request_approval?: (tool: ToolCall, context: ToolExecutionContext, mutatesState: boolean) => Promise<boolean | undefined>;
+  authorize?: (tool: ToolCall) => Promise<boolean>;
 }
 
 interface RegisteredTool {
@@ -121,7 +126,8 @@ function inferMutatesState(tool: ToolDefinition): boolean {
     return true;
   }
 
-  const toolName = tool.name.toLowerCase();
+  const prefix = tool.source ? `${tool.source}__` : undefined;
+  const toolName = (prefix && tool.name.startsWith(prefix) ? tool.name.slice(prefix.length) : tool.name).toLowerCase();
   if (/(write|edit|delete|update|create|save|remove)/.test(toolName)) {
     return true;
   }
@@ -139,7 +145,7 @@ function buildRegistry(tools: ToolDefinition[]): Map<string, RegisteredTool> {
     }
     registry.set(name, {
       name,
-      source: normalizeSource(normalized.source) ?? inferSourceFromToolName(name),
+      source: normalized.source?.trim() || inferSourceFromToolName(name),
       mutates_state: inferMutatesState(normalized),
       required_permissions: normalizePermissions(normalized.required_permissions)
     });
@@ -212,8 +218,8 @@ function canAccessTool(requiredPermissions: string[], actorPermissions: Set<stri
   return requiredPermissions.some((permission) => hasPermission(actorPermissions, permission));
 }
 
-function withinAllowedSources(source: string | undefined, allowedSources: string[]): boolean {
-  if (allowedSources.length === 0) {
+function withinAllowedSources(source: string | undefined, allowedSources: string[] | undefined): boolean {
+  if (allowedSources === undefined) {
     return true;
   }
   if (!source) {
@@ -222,14 +228,12 @@ function withinAllowedSources(source: string | undefined, allowedSources: string
   return allowedSources.includes(source);
 }
 
-function resolveAllowedSources(configuredSources: string[], metadata: AgentLoopRequestMetadata): string[] {
-  const metadataSources = normalizeSourceList(metadata.allowed_tool_sources);
-  if (configuredSources.length === 0) {
-    return metadataSources;
-  }
-  if (metadataSources.length === 0) {
-    return configuredSources;
-  }
+function resolveAllowedSources(configuredSources: string[] | undefined, metadata: AgentLoopRequestMetadata): string[] | undefined {
+  const metadataSources = Array.isArray(metadata.allowed_tool_sources)
+    ? normalizeSourceList(metadata.allowed_tool_sources)
+    : undefined;
+  if (configuredSources === undefined) return metadataSources;
+  if (metadataSources === undefined) return configuredSources;
   const metadataSet = new Set(metadataSources);
   return configuredSources.filter((source) => metadataSet.has(source));
 }
@@ -252,7 +256,7 @@ export function createToolExecutor(config: ToolExecutorConfig): ToolExecutor {
   const handlers = config.handlers ?? {};
   const allowedToolNames = configuredToolNames(config.tools);
   const toolRegistry = buildRegistry(config.tools);
-  const configuredAllowedSources = normalizeSourceList(config.allowed_tool_sources);
+  const configuredAllowedSources = config.allowed_tool_sources === undefined ? undefined : normalizeSourceList(config.allowed_tool_sources);
   const approvalGate = config.approval_gate ?? createApprovalGate();
 
   return {
@@ -296,7 +300,9 @@ export function createToolExecutor(config: ToolExecutorConfig): ToolExecutor {
           return toToolFailure(toolCall, "tool_not_allowed");
         }
 
-        if (!withinAllowedSources(registeredTool?.source, allowedSources)) {
+        const source = registeredTool?.source;
+        if (!withinAllowedSources(normalizeSource(source), allowedSources) ||
+            (source && toolCall.source_id !== undefined && toolCall.source_id !== source)) {
           emitAuditLog({
             category: "tool",
             action: "tool_scope_check",
@@ -305,12 +311,14 @@ export function createToolExecutor(config: ToolExecutorConfig): ToolExecutor {
             correlation_id: context.metadata.correlation_id,
             actor_id: typeof context.metadata.actor_id === "string" ? context.metadata.actor_id : undefined,
             details: {
-              source: registeredTool?.source,
+              source,
               allowed_sources: allowedSources
             }
           });
           return toToolFailure(toolCall, "scope_violation");
         }
+
+        if (source) toolCall.source_id = source;
 
         if (!canAccessTool(registeredTool?.required_permissions ?? [], actorPermissions)) {
           emitAuditLog({
@@ -326,6 +334,9 @@ export function createToolExecutor(config: ToolExecutorConfig): ToolExecutor {
           });
           return toToolFailure(toolCall, "unauthorized");
         }
+        if (config.authorize && !await config.authorize(toolCall)) {
+          return toToolFailure(toolCall, "unauthorized");
+        }
 
         const handler = handlers[toolName];
         if (typeof handler !== "function") {
@@ -333,7 +344,12 @@ export function createToolExecutor(config: ToolExecutorConfig): ToolExecutor {
         }
 
         let approval: ApprovalEvaluation | undefined;
-        if (registeredTool?.mutates_state) {
+        const approvalDecision = await config.request_approval?.(toolCall, context, registeredTool?.mutates_state ?? false);
+        if (approvalDecision === false) return toToolFailure(toolCall, "approval_denied");
+        if (approvalDecision === true && config.authorize && !await config.authorize(toolCall)) {
+          return toToolFailure(toolCall, "unauthorized");
+        }
+        if (registeredTool?.mutates_state && approvalDecision === undefined) {
           approval = await approvalGate.evaluate({
             action: "tool.execute.write",
             target: toolName,
@@ -378,11 +394,13 @@ export function createToolExecutor(config: ToolExecutorConfig): ToolExecutor {
         }
 
         try {
+          context.signal?.throwIfAborted();
           if (toolCall.invalid_arguments) {
             return toToolFailure(toolCall, "execution_failed", approval);
           }
 
           const output = await handler(toolCall.arguments, context);
+          context.signal?.throwIfAborted();
           emitAuditLog({
             category: "tool",
             action: "tool_call",

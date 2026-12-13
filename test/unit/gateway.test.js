@@ -274,6 +274,97 @@ test("gateway supports appending to existing conversations using canonical route
   });
 });
 
+test("gateway excludes unfinished historical turns and keeps out-of-order replies with the correct request", async () => {
+  await withTempMemoryRoot(async (memoryRoot) => {
+    const memory = await createMemoryTools({ memory_root: memoryRoot });
+    const store = createGatewayConversationStore({ memory });
+    const handler = createAgentLoopHandler((_index, request) => [
+      { event: "text-delta", data: { text: `Reply to ${request.body.messages.at(-1).content[0].text}` } },
+      { event: "done" }
+    ]);
+    const conversationId = "older-conversation";
+    await memory.saveConversation(conversationId, [
+      { role: "user", content: "Legacy complete question" },
+      { role: "assistant", content: "Legacy complete reply" },
+      { role: "user", content: "Legacy unanswered question" },
+      { role: "user", content: "Legacy dangling-tool question" },
+      { role: "assistant", content: [{ type: "tool_call", id: "dangling", source_id: "test", name: "lookup", arguments: {} }] }
+    ]);
+    const routes = createGatewayRoutes({ conversation_store: store, agent_loop_handler: handler.handler });
+    const path = `/conversations/${conversationId}`;
+    const headers = { "X-Actor-ID": "owner", "X-Actor-Permissions": "*" };
+    const post = (text, metadata) => routes.handle({
+      method: "POST", path: path + "/messages", headers, body: { content: [{ type: "text", text }], metadata }
+    });
+    const first = await post("First open request", { view: "first" });
+    const second = await post("Second open request", { view: "second" });
+    const secondEvents = await collectEvents(second.stream);
+    const firstEvents = await collectEvents(first.stream);
+    assert.equal(secondEvents.at(-1).event, "done");
+    assert.equal(firstEvents.at(-1).event, "done");
+    for (const [index, text] of ["Second open request", "First open request"].entries()) {
+      assert.deepEqual(handler.calls[index].body.messages, [
+        { role: "user", content: "Legacy complete question" },
+        { role: "assistant", content: "Legacy complete reply" },
+        { role: "user", content: [{ type: "text", text }] }
+      ]);
+    }
+    assert.equal(secondEvents[0].data.omitted_turn_count, 3);
+
+    const reopened = createGatewayConversationStore({ memory: await createMemoryTools({ memory_root: memoryRoot }) });
+    const { messages } = await reopened.getConversationDetail(conversationId);
+    assert.equal(messages.length, 9);
+    assert.deepEqual([messages[1].model, messages[1].provider], ["unknown", "unknown"]);
+    assert.deepEqual(messages.slice(-4).map(message => message.content[0].text), [
+      "First open request", "Reply to First open request", "Second open request", "Reply to Second open request"
+    ]);
+    assert.deepEqual(messages.slice(-4).map(message => message.metadata?.view), ["first", undefined, "second", undefined]);
+    assert.equal(messages[6].id, firstEvents.at(-1).data.message_id);
+    assert.equal(messages[8].id, secondEvents.at(-1).data.message_id);
+  });
+});
+
+test("gateway tells the caller if an incoming message cannot be saved or the Agent Loop is unavailable", async () => {
+  await withTempMemoryRoot(async (memoryRoot) => {
+    const memory = await createMemoryTools({ memory_root: memoryRoot });
+    const store = createGatewayConversationStore({ memory });
+    let dispatched = 0;
+    const routes = createGatewayRoutes({
+      conversation_store: store,
+      agent_loop_handler: {
+        async *handle() {
+          dispatched++;
+          throw new Error("Unavailable transport");
+        }
+      }
+    });
+    const request = {
+      method: "POST", headers: { "X-Actor-ID": "owner", "X-Actor-Permissions": "*" },
+      body: { content: [{ type: "text", text: "request fixture" }] }
+    };
+    const missing = await routes.handle({ ...request, path: "/conversations/missing/messages" });
+    assert.deepEqual([missing.status, missing.body.code], [404, "conversation_not_found"]);
+    const history = path.join(memoryRoot, "history", "changes.jsonl");
+    await fsp.rename(history, history + ".available");
+    try {
+      const unsaved = await routes.handle({ ...request, path: "/conversations/messages" });
+      assert.deepEqual([unsaved.status, unsaved.body.code], [503, "storage_error"]);
+      assert.equal(unsaved.stream, undefined);
+      assert.equal(dispatched, 0);
+    } finally {
+      await fsp.rename(history + ".available", history);
+    }
+    const unreachable = await routes.handle({ ...request, path: "/conversations/messages" });
+    const events = await collectEvents(unreachable.stream);
+    assert.deepEqual(events.map(event => event.event), ["error"]);
+    assert.equal(events[0].data.code, "agent_loop_unavailable");
+    const { messages } = await store.getConversationDetail(unreachable.headers["X-Conversation-ID"]);
+    assert.deepEqual(messages.map(message => message.role), ["user"]);
+    assert.equal(messages[0].extensions["paa.turn"].status, "failed");
+    assert.equal(dispatched, 1);
+  });
+});
+
 test("gateway server can apply auth preprocessing before routing", async () => {
   let routedRequest = null;
   const routes = {
@@ -405,4 +496,30 @@ test("gateway server sanitizes auth errors for client responses", async () => {
   assert.equal(response.status, 401);
   assert.equal(response.body.code, "unauthorized");
   assert.equal(response.body.message, "Request authorization failed.");
+});
+
+test("gateway never confirms completion when a replacement Agent Loop leaves tool calls unresolved", async () => {
+  await withTempMemoryRoot(async (memoryRoot) => {
+    const memory = await createMemoryTools({ memory_root: memoryRoot });
+    const store = createGatewayConversationStore({ memory });
+    const call = { event: "tool-call", data: { id: "lookup-1", name: "lookup", source_id: "fixture", arguments: {} } };
+    const malformed = [
+      [call, { event: "done", data: { finish_reason: "stop" } }],
+      [call, { event: "tool-result", data: { id: "unrelated", output: "wrong result" } }],
+      [call, { event: "tool-result", data: { id: "lookup-1", source_id: "other", output: "wrong source" } }]
+    ];
+    for (const stream of malformed) {
+      const agentLoop = createAgentLoopHandler(() => stream);
+      const routes = createGatewayRoutes({ conversation_store: store, agent_loop_handler: agentLoop.handler });
+      const response = await routes.handle({ method: "POST", path: "/conversations/messages",
+        headers: { "X-Actor-ID": "fixture-owner", "X-Actor-Permissions": "*" },
+        body: { content: [{ type: "text", text: "Look up the fixture" }] } });
+      const events = await collectEvents(response.stream);
+      assert.deepEqual(events.map((event) => event.event), ["tool-call", "error"]);
+      const saved = await store.getConversationDetail(response.headers["X-Conversation-ID"]);
+      assert.equal(saved.messages[0].extensions["paa.turn"].status, "failed");
+      assert.equal(saved.messages[1].content[0].id, "lookup-1");
+      assert.equal(saved.messages.length, 2);
+    }
+  });
 });

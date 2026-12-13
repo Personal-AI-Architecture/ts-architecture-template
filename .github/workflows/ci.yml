@@ -41,8 +41,10 @@ jobs:
           repository: Personal-AI-Architecture/paa-conformance-validator
           path: paa-validator
 
-      - name: Validate current PAA source and template commands
-        run: node paa-validator/bin/paa-validate.js --target paa.target.json --source-checkout paa-source --source-ref HEAD
+      - name: Validate pinned PAA source and template commands
+        run: |
+          source_commit=$(node -p "require('./paa.lock.json').commit")
+          node paa-validator/bin/paa-validate.js --target paa.target.json --source-checkout paa-source --source-ref "$source_commit"
 
       - name: Typecheck
         run: node ./node_modules/typescript/bin/tsc --noEmit
@@ -57,6 +59,8 @@ jobs:
         run: npm test
 
       - name: Integration tests
+        env:
+          PAA_TEST_DOCKER: 1
         run: node --test test/integration/*.test.js
 
       - name: Conformance tests
@@ -73,12 +77,6 @@ jobs:
 
       - name: Acceptance check
         run: node ./scripts/acceptance-check.ts
-
-      - name: Checkout shared PAA validator
-        uses: actions/checkout@v4
-        with:
-          repository: Personal-AI-Architecture/paa-conformance-validator
-          path: paa-validator
 
       - name: Validate running Gateway and restart persistence
         run: node paa-validator/bin/paa-live-target.js --target paa.target.json

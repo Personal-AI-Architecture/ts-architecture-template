@@ -112,8 +112,9 @@ function checkAgentLoopUsesConfiguredTools(agentLoopSource, errors) {
     errors.push("Agent loop must derive tool list from configured tools.");
   }
 
-  if (!/toModelRequest\(messages,\s*configuredTools,\s*request\.model,\s*request\.provider,\s*contextData\)/.test(agentLoopSource)) {
-    errors.push("Agent loop must send configured tools to model adapter.");
+  if (!/configuredTools\.filter\(tool => selectedNames\.has\(tool\.name\)\)/.test(agentLoopSource) ||
+      !/toModelRequest\(messages,\s*selectedTools,\s*request\.model,\s*request\.provider,\s*contextData\)/.test(agentLoopSource)) {
+    errors.push("Agent loop must send only configured tool definitions to the model adapter.");
   }
 
   if (/request\.metadata\.(provider|provider_adapter|model|tools|tool_sources)\b/.test(agentLoopSource)) {
@@ -206,8 +207,8 @@ async function checkProviderSwapBehavior(errors) {
         status: 200,
         statusText: "OK",
         body: (async function* createBody() {
-          yield Buffer.from('data: {"choices":[{"finish_reason":"stop"}]}\\n\\n', "utf8");
-          yield Buffer.from("data: [DONE]\\n\\n", "utf8");
+          yield Buffer.from('data: {"choices":[{"finish_reason":"stop"}]}\n\n', "utf8");
+          yield Buffer.from("data: [DONE]\n\n", "utf8");
         })(),
         text: async () => "",
         json: async () => ({})
@@ -243,9 +244,9 @@ async function checkModelSwapBehavior(errors) {
           status: 200,
           statusText: "OK",
           body: (async function* createBody() {
-            yield Buffer.from('data: {"choices":[{"delta":{"content":"ok"}}]}\\n\\n', "utf8");
-            yield Buffer.from('data: {"choices":[{"finish_reason":"stop"}]}\\n\\n', "utf8");
-            yield Buffer.from("data: [DONE]\\n\\n", "utf8");
+            yield Buffer.from('data: {"choices":[{"delta":{"content":"ok"}}]}\n\n', "utf8");
+            yield Buffer.from('data: {"choices":[{"finish_reason":"stop"}]}\n\n', "utf8");
+            yield Buffer.from("data: [DONE]\n\n", "utf8");
           })(),
           text: async () => "",
           json: async () => ({})
@@ -261,10 +262,11 @@ async function checkModelSwapBehavior(errors) {
       provider: "local"
     };
 
-    for await (const _chunk of adapter.stream(request)) {
-      // consume stream
+    let completed = false;
+    for await (const chunk of adapter.stream(request)) {
+      if (chunk.type === "done") completed = true;
     }
-
+    assert.ok(completed, "Model swap fixture did not produce a completed stream.");
   }
 
   await sendModel("gpt-first");
@@ -308,7 +310,7 @@ async function checkToolSwapBehavior(errors) {
     }
   };
 
-  async function runWithTools(tools) {
+  async function runWithTools(tools, selectedNames) {
     const calls = [];
     const loop = createAgentLoop({
       model_adapter: {
@@ -318,7 +320,8 @@ async function checkToolSwapBehavior(errors) {
           yield { type: "done" };
         }
       },
-      tools
+      tools,
+      ...(selectedNames ? { select_model_tool_names: () => new Set(selectedNames) } : {})
     });
 
     const events = [];
@@ -352,6 +355,10 @@ async function checkToolSwapBehavior(errors) {
   if (secondToolName !== "tool_b") {
     errors.push("Tool swap check failed: second run should use configured tool_b.");
   }
+
+  const selected = await runWithTools([toolA, toolB], ["tool_b", "tool_runtime_override"]);
+  assert.deepEqual(selected.calls[0]?.tools.map(tool => tool.name), ["tool_b"],
+    "Selection must filter the configured catalog and cannot introduce an unconfigured tool.");
 
   if (runA.events[runA.events.length - 1]?.event !== "done") {
     errors.push("Tool swap check failed: first run must complete with done event.");

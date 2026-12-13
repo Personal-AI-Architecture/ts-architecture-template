@@ -13,20 +13,25 @@ import {
 import { emitAuditLog } from "../types/audit";
 import { toErrorDiagnostics } from "../types/safety";
 import { createErrorEvent, createDoneEvent, toProviderErrorEvent, toStreamEventFromModelChunk } from "./stream";
-import { createToolExecutor, type ToolExecutor } from "./tool-executor";
+import { createToolExecutor, type ToolExecutor, type ToolExecutionResult } from "./tool-executor";
 import { DEFAULT_CONTEXT_LIMITS, contextCost, modelLimit, type ContextLimits } from "../types/context";
 
 export interface AgentLoopConfig {
   model_adapter: ModelAdapter;
+  bootstrap_prompt?: string;
   tools: ToolDefinition[];
   tool_executor?: ToolExecutor;
+  select_model_tool_names?: () => ReadonlySet<string>;
   allowed_tool_sources?: string[];
   context_limits?: ContextLimits;
-  load_tools?: () => Promise<{ tools: ToolDefinition[]; tool_executor: ToolExecutor }>;
+  load_tools?: (signal?: AbortSignal, context?: Record<string, unknown>) =>
+    Promise<{ tools: ToolDefinition[]; tool_executor: ToolExecutor; select_model_tool_names?: () => ReadonlySet<string> }>;
+  verify_auth_context?: (context: unknown) => boolean;
+  authorize_turn?: (context: unknown) => Promise<boolean>;
 }
 
 export interface AgentLoop {
-  run(request: AgentLoopChatRequest): AsyncGenerator<AgentLoopStreamEvent>;
+  run(request: AgentLoopChatRequest, signal?: AbortSignal): AsyncGenerator<AgentLoopStreamEvent>;
 }
 
 export interface AgentLoopChatHandlerRequest {
@@ -34,17 +39,12 @@ export interface AgentLoopChatHandlerRequest {
   path: string;
   headers?: Record<string, string | string[] | undefined>;
   body: AgentLoopChatRequest;
+  signal?: AbortSignal;
 }
 
 export interface AgentLoopChatHandler {
   readonly context_limits: ContextLimits;
   handle(request: AgentLoopChatHandlerRequest): AsyncGenerator<AgentLoopStreamEvent>;
-}
-
-interface ToolCallState {
-  id: string;
-  name: string;
-  arguments: string;
 }
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {
@@ -93,9 +93,28 @@ function toModelRequest(
   messages: CanonicalMessage[], tools: ToolDefinition[], model: string, provider: string, contextData?: ContentPart[]
 ): ModelChatRequest {
   return {
-    messages: copyMessages(messages),
+    messages: messages.map((message) => {
+      const content: ContentPart[] = Array.isArray(message.content) ? [...message.content]
+        : message.role === "tool" ? [{ type: "tool_result", tool_call_id: message.tool_call_id, result: message.content }]
+          : message.content ? [{ type: "text", text: message.content }] : [];
+      if (message.role === "assistant" && !content.some(part => part.type === "tool_call")) {
+        for (const call of message.tool_calls ?? []) {
+          content.push({ type: "tool_call", id: call.id, source_id: call.source_id ?? sourceIdForToolName(call.name, tools),
+            name: call.name, arguments: call.arguments });
+        }
+      }
+      if (content.length === 0) content.push({ type: "text", text: "" });
+      return { role: message.role, content };
+    }),
     ...(contextData ? { context_data: contextData } : {}),
-    tools,
+    tools: tools.map((tool) => ({
+      name: tool.name, description: tool.description, parameters: tool.parameters,
+      source: { id: tool.source ?? sourceIdForToolName(tool.name, tools), kind: tool.source_kind ?? "builtin" },
+      visibility: {
+        mode: tool.category === "discoverable" ? "discoverable" : "always_send",
+        authorization: tool.authorization ?? "permitted"
+      }
+    })),
     stream: true,
     model,
     provider
@@ -144,72 +163,6 @@ function parseActorPermissionsHeader(value: string | undefined): string[] {
     .split(",")
     .map((entry) => entry.trim())
     .filter((entry) => entry.length > 0);
-}
-
-function initializeToolCallState(delta: Record<string, unknown>, fallbackId: string): ToolCallState {
-  const id = toStringValue(delta.id).trim();
-  const source = asRecord(delta.function) ?? delta;
-  const name = toStringValue(source.name);
-  const args = toStringValue(source.arguments);
-
-  return {
-    id: id.length > 0 ? id : fallbackId,
-    name,
-    arguments: args
-  };
-}
-
-function mergeToolCallState(
-  current: ToolCallState,
-  delta: Record<string, unknown>,
-  fallbackId: string
-): ToolCallState {
-  const id = toStringValue(delta.id).trim();
-  const source = asRecord(delta.function) ?? delta;
-  const name = toStringValue(source.name);
-  const args = toStringValue(source.arguments);
-
-  return {
-    id: id.length > 0 ? id : current.id || fallbackId,
-    name: name.length > 0 ? name : current.name,
-    arguments: args.length > 0 ? `${current.arguments}${args}` : current.arguments
-  };
-}
-
-function upsertToolCallState(toolCalls: ToolCallState[], delta: Record<string, unknown>): ToolCallState {
-  const deltaId = toStringValue(delta.id).trim();
-  const fallbackId = `tool-call-${toolCalls.length + 1}`;
-
-  if (deltaId.length > 0) {
-    const existingIndex = toolCalls.findIndex((toolCall) => toolCall.id === deltaId);
-    if (existingIndex >= 0) {
-      const next = mergeToolCallState(toolCalls[existingIndex], delta, fallbackId);
-      toolCalls[existingIndex] = next;
-      return next;
-    }
-
-    const created = initializeToolCallState(delta, fallbackId);
-    toolCalls.push(created);
-    return created;
-  }
-
-  if (toolCalls.length === 0) {
-    const created = initializeToolCallState(delta, fallbackId);
-    toolCalls.push(created);
-    return created;
-  }
-
-  const lastIndex = toolCalls.length - 1;
-  const next = mergeToolCallState(toolCalls[lastIndex], delta, fallbackId);
-  toolCalls[lastIndex] = next;
-  return next;
-}
-
-function toToolCalls(states: ToolCallState[]): ToolCall[] {
-  return states
-    .filter((state) => state.name.trim().length > 0)
-    .map((state) => normalizeToolCall({ id: state.id, name: state.name, arguments: state.arguments }))
-    .filter((toolCall): toolCall is ToolCall => Boolean(toolCall));
 }
 
 function sourceIdForToolName(name: string, tools: ToolDefinition[]): string {
@@ -262,7 +215,7 @@ export function createAgentLoop(config: AgentLoopConfig): AgentLoop {
     });
 
   return {
-    async *run(request: AgentLoopChatRequest): AsyncGenerator<AgentLoopStreamEvent> {
+    async *run(request: AgentLoopChatRequest, signal?: AbortSignal): AsyncGenerator<AgentLoopStreamEvent> {
       const authContext = asRecord(request.auth_context);
       if (authContext && Object.keys(authContext).some((key) => !["actor", "authentication_id", "authenticated_at", "expires_at", "correlation_id"].includes(key))) {
         yield createErrorEvent("auth_error", "Authentication context was rejected.");
@@ -279,6 +232,10 @@ export function createAgentLoop(config: AgentLoopConfig): AgentLoop {
         return;
       }
       const messages = copyMessages(request.messages ?? []);
+      const bootstrap = config.bootstrap_prompt?.trim() ?? "";
+      const ownerInstructions = { role: "system" as const, content: bootstrap };
+      if (bootstrap) messages.unshift(ownerInstructions);
+      const loadedSkills = new Map<string, string>();
       const summary = request.context_summary;
       let contextData: ContentPart[] | undefined;
       if (summary) {
@@ -290,20 +247,33 @@ export function createAgentLoop(config: AgentLoopConfig): AgentLoop {
         }
         contextData = [{ type: "text", text: summary.text }];
       }
-      let nextModelRequest = toModelRequest(messages, configuredTools, request.model, request.provider, contextData);
+      const modelRequest = () => {
+        const selectedNames = config.select_model_tool_names?.();
+        const selectedTools = selectedNames ? configuredTools.filter(tool => selectedNames.has(tool.name)) : configuredTools;
+        return toModelRequest(messages, selectedTools, request.model, request.provider, contextData);
+      };
+      let nextModelRequest = modelRequest();
 
       while (true) {
-        if (contextCost(nextModelRequest.messages, configuredTools, nextModelRequest.context_data) > limit) {
+        if (signal?.aborted) break;
+        if (config.authorize_turn && !await config.authorize_turn(authContext)) {
+          yield createErrorEvent("auth_error", "The turn could not be authorized.");
+          return;
+        }
+        if (contextCost(nextModelRequest.messages, nextModelRequest.tools, nextModelRequest.context_data) > limit) {
           yield createErrorEvent("context_overflow", "Selected model context window exceeded.");
           return;
         }
         let assistantText = "";
+        let completed = false;
         let doneDelta: Record<string, unknown> | undefined;
-        const toolCallStates: ToolCallState[] = [];
+        const calls = new Map<string, ToolCall>();
 
         try {
-          for await (const chunk of config.model_adapter.stream(nextModelRequest)) {
+          for await (const chunk of config.model_adapter.stream(nextModelRequest, signal)) {
+            if (signal?.aborted) break;
             if (chunk.type === "done") {
+              completed = true;
               doneDelta = asRecord(chunk.delta);
               break;
             }
@@ -324,21 +294,15 @@ export function createAgentLoop(config: AgentLoopConfig): AgentLoop {
 
             if (chunk.type === "tool-call") {
               const data = asRecord(chunk.delta) ?? {};
-              const next = upsertToolCallState(toolCallStates, data);
-              yield {
-                event: "tool-call",
-                data: {
-                  id: next.id,
-                  source_id: sourceIdForToolName(next.name, configuredTools),
-                  name: next.name,
-                  arguments: normalizeToolCall({
-                    id: next.id,
-                    name: next.name,
-                    arguments: next.arguments,
-                    source_id: sourceIdForToolName(next.name, configuredTools)
-                  })?.arguments ?? {}
-                }
-              };
+              const call = normalizeToolCall({ id: data.id, name: data.name, arguments: data.arguments,
+                invalid_arguments: data.invalid_arguments });
+              if (!call?.id.trim() || calls.has(call.id)) {
+                yield createErrorEvent("provider_error", "The model returned a missing or repeated tool call identity.");
+                return;
+              }
+              call.source_id = sourceIdForToolName(call.name, configuredTools);
+              calls.set(call.id, call);
+              yield { event: "tool-call", data: { ...call } };
               continue;
             }
 
@@ -348,6 +312,7 @@ export function createAgentLoop(config: AgentLoopConfig): AgentLoop {
             }
           }
         } catch (error) {
+          if (signal?.aborted) break;
           emitAuditLog({
             category: "agent-loop",
             action: "provider_stream_error",
@@ -356,25 +321,60 @@ export function createAgentLoop(config: AgentLoopConfig): AgentLoop {
             actor_id: typeof request.metadata.actor_id === "string" ? request.metadata.actor_id : undefined,
             diagnostics: toErrorDiagnostics(error)
           });
-          yield toProviderErrorEvent(error);
+          const event = toProviderErrorEvent(error);
+          yield assistantText || calls.size ? { ...event, data: { ...event.data, incomplete: true } } : event;
+          return;
+        }
+        if (signal?.aborted) break;
+
+        if (!completed) {
+          yield { event: "error", data: {
+            code: "provider_error", message: "The model stream ended before completion.", incomplete: true
+          } };
           return;
         }
 
-        const toolCalls = toToolCalls(toolCallStates).map((toolCall) => ({
-          ...toolCall,
-          source_id: toolCall.source_id ?? sourceIdForToolName(toolCall.name, configuredTools)
-        }));
+        const toolCalls = [...calls.values()];
         appendAssistantMessage(messages, assistantText, toolCalls);
+        if (toolCalls.length === 0 && doneDelta?.finish_reason === "tool_calls") {
+          yield createErrorEvent("provider_error", "The model returned an incomplete tool call.");
+          return;
+        }
 
         if (toolCalls.length === 0) {
           yield createDoneEvent(doneDelta);
           return;
         }
 
-        let executionResults;
+        let executionResults: ToolExecutionResult[];
         try {
-          executionResults = await toolExecutor.executeMany(toolCalls, { metadata: request.metadata });
+          if (signal?.aborted) break;
+          const approvalEvents: AgentLoopStreamEvent[] = [];
+          let wake: (() => void) | undefined;
+          let finished = false;
+          const execution = toolExecutor.executeMany(toolCalls, {
+            metadata: request.metadata, signal,
+            emit_approval(event) {
+              approvalEvents.push({ event: event.event, data: { ...event.data } });
+              wake?.();
+            },
+            load_owner_skill(key, instructions) {
+              loadedSkills.set(key, instructions);
+              if (messages[0] !== ownerInstructions) messages.unshift(ownerInstructions);
+              ownerInstructions.content = [bootstrap, ...[...loadedSkills].map(([path, instructions]) =>
+                `Owner-enabled skill from Memory (${path}):\n${instructions}`)].filter(Boolean).join("\n\n");
+            }
+          });
+          const complete = () => { finished = true; wake?.(); };
+          void execution.then(complete, complete);
+          while (!finished || approvalEvents.length) {
+            const event = approvalEvents.shift();
+            if (event) yield event;
+            else await new Promise<void>(resolve => { wake = resolve; });
+          }
+          executionResults = await execution;
         } catch (error) {
+          if (signal?.aborted) break;
           emitAuditLog({
             category: "agent-loop",
             action: "tool_execution_error",
@@ -383,48 +383,43 @@ export function createAgentLoop(config: AgentLoopConfig): AgentLoop {
             actor_id: typeof request.metadata.actor_id === "string" ? request.metadata.actor_id : undefined,
             diagnostics: toErrorDiagnostics(error)
           });
-          yield createErrorEvent("tool_error");
-          return;
+          executionResults = [];
         }
+        if (signal?.aborted) break;
 
-        let hasFailure = false;
-
-        for (const result of executionResults) {
-          const toolName = result.tool_call.name;
-          const toolCallId = result.tool_call.id;
+        const byId = new Map(executionResults.map((result) => [result.tool_call.id, result]));
+        for (const call of toolCalls) {
+          if (signal?.aborted) break;
+          const result = byId.get(call.id);
+          const toolName = call.name;
+          const toolCallId = call.id;
           const approvalFields = {
-            ...(result.approval_request ? { approval_request: result.approval_request } : {}),
-            ...(result.approval_result ? { approval_result: result.approval_result } : {})
+            ...(result?.approval_request ? { approval_request: result.approval_request } : {}),
+            ...(result?.approval_result ? { approval_result: result.approval_result } : {})
           };
 
-          if (!result.ok) {
-            hasFailure = true;
-            if (Object.keys(approvalFields).length > 0 || result.failure_code) {
-              yield {
-                event: "tool-result",
-                data: {
-                  id: toolCallId,
-                  source_id: result.tool_call.source_id ?? sourceIdForToolName(toolName, configuredTools),
-                  name: toolName,
-                  error: result.failure_code ?? "tool_error",
-                  ...approvalFields
-                }
-              };
-            }
+          if (!result?.ok) {
+            const failure = result?.failure_code ?? "execution_failed";
+            messages.push({ role: "tool", tool_call_id: toolCallId,
+              content: [{ type: "tool_result", tool_call_id: toolCallId, result: { error: failure }, is_error: true }] });
+            yield {
+              event: "tool-result",
+              data: { id: toolCallId, source_id: call.source_id, name: toolName, error: failure, ...approvalFields }
+            };
             continue;
           }
 
           messages.push({
             role: "tool",
             tool_call_id: toolCallId,
-            content: result.content
+            content: [{ type: "tool_result", tool_call_id: toolCallId, result: result.output ?? null }]
           });
 
           yield {
             event: "tool-result",
             data: {
               id: toolCallId,
-              source_id: result.tool_call.source_id ?? sourceIdForToolName(toolName, configuredTools),
+              source_id: call.source_id,
               name: toolName,
               output: serializeToolOutput(result.output),
               ...approvalFields
@@ -432,13 +427,11 @@ export function createAgentLoop(config: AgentLoopConfig): AgentLoop {
           };
         }
 
-        if (hasFailure) {
-          yield createErrorEvent("tool_error");
-          return;
-        }
-
-        nextModelRequest = toModelRequest(messages, configuredTools, request.model, request.provider, contextData);
+        nextModelRequest = modelRequest();
       }
+      emitAuditLog({ category: "loop", action: "cancelled", outcome: "cancelled",
+        actor_id: request.metadata.actor_id, correlation_id: request.metadata.correlation_id });
+      yield createErrorEvent("auth_error", "The active turn was cancelled.");
     }
   };
 }
@@ -467,10 +460,13 @@ export function createAgentLoopChatHandler(config: AgentLoopConfig): AgentLoopCh
       const actorPermissions = readHeaderValue(request.headers, "X-Actor-Permissions");
       const authContext = asRecord(request.body.auth_context);
       const actor = asRecord(authContext?.actor);
+      const expiresAt = authContext?.expires_at;
       if (
         typeof request.body.model !== "string" || request.body.model.trim().length === 0 ||
         typeof request.body.provider !== "string" || request.body.provider.trim().length === 0 ||
-        actor?.id !== actorId || authContext?.correlation_id !== request.body.metadata.correlation_id
+        actor?.id !== actorId || authContext?.correlation_id !== request.body.metadata.correlation_id ||
+        (expiresAt !== undefined && !(typeof expiresAt === "string" && Date.parse(expiresAt) > Date.now())) ||
+        (config.verify_auth_context && !config.verify_auth_context(authContext))
       ) {
         yield createErrorEvent("provider_error", "Invalid model or authenticated actor context.");
         return;
@@ -486,9 +482,18 @@ export function createAgentLoopChatHandler(config: AgentLoopConfig): AgentLoopCh
 
       let loop: AgentLoop;
       try {
-        const loaded = config.load_tools ? await config.load_tools() : undefined;
+        request.signal?.throwIfAborted();
+        if (config.authorize_turn && !await config.authorize_turn(authContext)) {
+          yield createErrorEvent("auth_error", "The turn could not be authorized.");
+          return;
+        }
+        const loaded = config.load_tools ? await config.load_tools(request.signal, authContext) : undefined;
         loop = createAgentLoop(loaded ? { ...config, ...loaded } : config);
       } catch (error) {
+        if (request.signal?.aborted) {
+          yield createErrorEvent("auth_error", "The active turn was cancelled.");
+          return;
+        }
         emitAuditLog({
           category: "agent-loop",
           action: "tool_source_discovery_error",
@@ -499,7 +504,7 @@ export function createAgentLoopChatHandler(config: AgentLoopConfig): AgentLoopCh
         yield createErrorEvent("tool_error", "Configured tool source is unavailable.");
         return;
       }
-      yield* loop.run(bodyWithActorMetadata);
+      yield* loop.run(bodyWithActorMetadata, request.signal);
     }
   };
 }

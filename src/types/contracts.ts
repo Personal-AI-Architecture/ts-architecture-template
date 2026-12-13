@@ -51,8 +51,22 @@ export interface ToolDefinition {
   source?: string;
   source_kind?: string;
   category?: "always-send" | "discoverable";
+  authorization?: "permitted" | "not_permitted";
   mutates_state?: boolean;
   required_permissions?: string[];
+}
+
+export interface ModelToolDefinition {
+  name: string;
+  description: string;
+  parameters: Record<string, unknown>;
+  source: { id: string; kind: string };
+  visibility: { mode: "always_send" | "discoverable"; authorization: "permitted" | "not_permitted" };
+}
+
+export interface ModelMessage {
+  role: MessageRole;
+  content: ContentPart[];
 }
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {
@@ -96,6 +110,9 @@ export function normalizeToolDefinition(value: unknown): ToolDefinition | undefi
   const canonicalSource = asRecord(record.source);
   const canonicalSourceId = typeof canonicalSource?.id === "string" ? canonicalSource.id.trim() : "";
   const canonicalSourceKind = typeof canonicalSource?.kind === "string" ? canonicalSource.kind.trim() : "";
+  const visibility = asRecord(record.visibility);
+  const category = visibility?.mode === "always_send" ? "always-send" : visibility?.mode ?? record.category;
+  const authorization = visibility?.authorization ?? record.authorization;
   if (!name) {
     return undefined;
   }
@@ -108,8 +125,11 @@ export function normalizeToolDefinition(value: unknown): ToolDefinition | undefi
       ? { source: canonicalSourceId, source_kind: canonicalSourceKind }
       : typeof record.source === "string" ? { source: record.source } : {}),
     ...(typeof record.source_kind === "string" && record.source_kind.trim() ? { source_kind: record.source_kind.trim() } : {}),
-    ...(record.category === "always-send" || record.category === "discoverable"
-      ? { category: record.category }
+    ...(category === "always-send" || category === "discoverable"
+      ? { category }
+      : {}),
+    ...(authorization === "permitted" || authorization === "not_permitted"
+      ? { authorization }
       : {}),
     ...(record.mutates_state === true ? { mutates_state: true } : {}),
     ...(Array.isArray(record.required_permissions)
@@ -140,7 +160,7 @@ export function normalizeToolCall(value: unknown): ToolCall | undefined {
     ...(typeof record.source_id === "string" && record.source_id.trim().length > 0
       ? { source_id: record.source_id.trim() }
       : {}),
-    ...(parsed.invalid ? { invalid_arguments: true } : {})
+    ...(parsed.invalid || record.invalid_arguments === true ? { invalid_arguments: true } : {})
   };
 }
 
@@ -226,10 +246,26 @@ export interface AgentLoopActorHeaders {
   "X-Actor-Permissions": string;
 }
 
+export type AuthContext = {
+  actor: {
+    id: string;
+    type: string;
+    display_name: string;
+    status: "active" | "suspended" | "revoked";
+    created: string;
+  };
+  authentication_id: string;
+  authenticated_at: string;
+  expires_at?: string;
+  correlation_id: string;
+};
+
 export type AgentLoopStreamEventName =
   | "text-delta"
   | "tool-call"
   | "tool-result"
+  | "approval-request"
+  | "approval-result"
   | "done"
   | "error";
 
@@ -248,10 +284,10 @@ export interface AgentLoopStreamEvent<TData = Record<string, unknown>> {
 }
 
 export interface CompletionRequest {
-  messages: CanonicalMessage[];
+  messages: (ModelMessage | CanonicalMessage)[];
   /** Data for the model that carries no message role or authority. */
   context_data?: ContentPart[];
-  tools?: ToolDefinition[];
+  tools?: (ModelToolDefinition | ToolDefinition)[];
   stream?: boolean;
   model: string;
   provider: string;
@@ -260,7 +296,7 @@ export interface CompletionRequest {
 }
 
 export type ModelChatRequest = CompletionRequest & {
-  tools: ToolDefinition[];
+  tools: (ModelToolDefinition | ToolDefinition)[];
   stream: true;
 };
 
@@ -272,7 +308,7 @@ export interface ModelStreamChunk {
 export interface ModelAdapter {
   readonly name: string;
   readonly context_limits?: Record<string, Record<string, number>>;
-  stream(request: ModelChatRequest): AsyncGenerator<ModelStreamChunk>;
+  stream(request: ModelChatRequest, signal?: AbortSignal): AsyncGenerator<ModelStreamChunk>;
 }
 
 export interface RuntimeConfiguration {

@@ -1,18 +1,23 @@
 declare const require: (id: string) => any;
 
 const fs = require("fs").promises as {
-  mkdir(path: string, options?: { recursive?: boolean }): Promise<void>;
+  mkdir(path: string, options?: { recursive?: boolean; mode?: number }): Promise<void>;
   readFile(path: string, encoding?: string): Promise<string>;
   readdir(path: string): Promise<string[]>;
+  realpath(path: string): Promise<string>;
   rename(from: string, to: string): Promise<void>;
   rm(path: string, options?: { force?: boolean }): Promise<void>;
   writeFile(path: string, data: string, encoding?: string): Promise<void>;
 };
 const path = require("path") as {
   join(...parts: string[]): string;
+  dirname(file: string): string;
 };
 
 import { type CanonicalMessage } from "../types/contracts";
+import { randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
+import { MemoryConflictError, withMemoryLock } from "./lock";
 import {
   createApprovalGate,
   type ApprovalDecider,
@@ -22,11 +27,24 @@ import {
 import { emitAuditLog } from "../types/audit";
 import { toErrorDiagnostics } from "../types/safety";
 import { exportMemoryData, type MemoryExportPayload } from "./export";
+import { purgeUnappliedRecord } from "./portable-memory";
 import {
-  appendMemoryHistoryRecord,
+  assertNoPendingMemoryOperation,
+  commitMemoryHistoryRecord,
+  finishMemoryChange,
+  newMemoryHistoryRecord,
+  readPendingChange,
+  readPurgeGeneration,
+  replaceMemoryFile,
+  startMemoryChange,
   assertMemoryHistoryReady,
+  finishMemoryPurge,
   initializeMemoryHistory,
   readMemoryHistory,
+  readPendingPurge,
+  startMemoryPurge,
+  type MemoryChangeOperation,
+  type MemoryHistoryHandle,
   type MemoryHistoryQuery,
   type MemoryHistoryRecord
 } from "./history";
@@ -44,6 +62,7 @@ export interface MemoryRecord<TValue = unknown> {
   value: TValue;
   created_at: string;
   updated_at: string;
+  revision?: string;
 }
 
 export interface ConversationRecord {
@@ -63,11 +82,21 @@ export interface MemorySearchQuery {
   limit?: number;
 }
 
+export class MemoryVersionNotFoundError extends Error {
+  constructor() {
+    super("No saved state for this Memory version.");
+    this.name = "MemoryVersionNotFoundError";
+  }
+}
+
 export interface MemoryTools {
   read<TValue = unknown>(key: string): Promise<MemoryRecord<TValue> | null>;
-  write<TValue = unknown>(key: string, value: TValue): Promise<MemoryRecord<TValue>>;
+  write<TValue = unknown>(key: string, value: TValue, expectedRevision?: string | null,
+    proposedRevision?: string): Promise<MemoryRecord<TValue>>;
   edit<TValue = unknown>(key: string, patch: MemoryEditPatch): Promise<MemoryRecord<TValue>>;
-  delete(key: string): Promise<boolean>;
+  delete(key: string, expectedRevision?: string | null): Promise<boolean>;
+  purge(key: string): Promise<boolean>;
+  restore<TValue = unknown>(key: string, version: string): Promise<MemoryRecord<TValue>>;
   search<TValue = unknown>(query: MemorySearchQuery): Promise<MemoryRecord<TValue>[]>;
   list<TValue = unknown>(query?: MemoryListQuery): Promise<MemoryRecord<TValue>[]>;
   history(query?: MemoryHistoryQuery): Promise<MemoryHistoryRecord[]>;
@@ -75,7 +104,9 @@ export interface MemoryTools {
   saveConversation(
     conversationId: string,
     messages: CanonicalMessage[],
-    metadata?: Record<string, unknown>
+    metadata?: Record<string, unknown>,
+    expectedRevision?: string,
+    signal?: AbortSignal
   ): Promise<MemoryRecord<ConversationRecord>>;
   getConversation(conversationId: string): Promise<MemoryRecord<ConversationRecord> | null>;
   appendConversationMessage(
@@ -86,6 +117,22 @@ export interface MemoryTools {
 
 const RECORDS_DIRECTORY = "records";
 const CONVERSATION_PREFIX = "conversations/";
+const activeMutations = new Set<string>();
+interface PendingChange {
+  next: MemoryRecord | null;
+  history: MemoryHistoryRecord;
+}
+
+function parsePendingChange(value: unknown): PendingChange {
+  const change = value as PendingChange;
+  const record = change?.history;
+  if (!record || typeof record.id !== "string" || typeof record.key !== "string" || !record.key.trim() ||
+      typeof record.timestamp !== "string" || !["write", "edit", "delete", "restore"].includes(record.operation) ||
+      (record.operation === "delete" ? change.next !== null : !isMemoryRecord(change.next) || change.next.key !== record.key)) {
+    throw new Error("Invalid pending Memory change.");
+  }
+  return change;
+}
 
 function nowIso(): string {
   return new Date().toISOString();
@@ -130,7 +177,7 @@ function isMemoryRecord(value: unknown): value is MemoryRecord<unknown> {
 
 async function createRecordsDirectory(memoryRoot: string): Promise<string> {
   const directory = path.join(memoryRoot, RECORDS_DIRECTORY);
-  await fs.mkdir(directory, { recursive: true });
+  await fs.mkdir(directory, { recursive: true, mode: 0o700 });
   return directory;
 }
 
@@ -147,16 +194,9 @@ async function readStoredRecord(recordsDir: string, key: string): Promise<Memory
   }
 }
 
-async function writeStoredRecord(recordsDir: string, record: MemoryRecord<unknown>): Promise<void> {
+async function writeStoredRecord(recordsDir: string, record: MemoryRecord): Promise<void> {
   const filePath = path.join(recordsDir, encodedFileName(record.key));
-  const temporary = `${filePath}.${Date.now()}-${Math.random().toString(16).slice(2)}.tmp`;
-  await fs.writeFile(temporary, `${JSON.stringify(record, null, 2)}\n`, "utf8");
-  try {
-    await fs.rename(temporary, filePath);
-  } catch (error) {
-    await fs.rm(temporary, { force: true });
-    throw error;
-  }
+  await replaceMemoryFile(filePath, `${JSON.stringify(record, null, 2)}\n`);
 }
 
 async function deleteStoredRecord(recordsDir: string, key: string): Promise<void> {
@@ -185,7 +225,7 @@ function serializeForSearch(value: unknown): string {
     return value;
   }
   try {
-    return JSON.stringify(value);
+    return JSON.stringify(value) ?? "";
   } catch {
     return "";
   }
@@ -198,7 +238,7 @@ function buildMemoryApprovalGate(config: MemoryToolsConfig["approvals"] | undefi
     mode: config?.mode,
     decide: async (request) => {
       const key = typeof request.metadata?.key === "string" ? request.metadata.key : "";
-      if (key.startsWith(CONVERSATION_PREFIX)) {
+      if (key.startsWith(CONVERSATION_PREFIX) && ["memory.write", "memory.edit", "memory.delete"].includes(request.action)) {
         return {
           approved: true,
           reason: "Conversation persistence is auto-approved."
@@ -219,13 +259,23 @@ export async function createMemoryTools(config: MemoryToolsConfig): Promise<Memo
     throw new Error("Memory root must be configured.");
   }
 
-  const recordsDir = await createRecordsDirectory(config.memory_root);
-  const historyHandle = await initializeMemoryHistory(config.memory_root);
-  await assertMemoryHistoryReady(historyHandle);
+  await fs.mkdir(config.memory_root, { recursive: true, mode: 0o700 });
+  const root = await fs.realpath(config.memory_root);
+  const recordsDir = path.join(root, RECORDS_DIRECTORY);
+  const historyHandle = await withMemoryLock(root, async () => {
+    await createRecordsDirectory(root);
+    const handle = await initializeMemoryHistory(root);
+    const pendingChange = await readPendingChange(handle);
+    const pendingPurge = await readPendingPurge(handle);
+    if (pendingChange !== undefined && pendingPurge) throw new Error("Conflicting pending Memory operations.");
+    if (pendingChange !== undefined) await completeChange(handle, parsePendingChange(pendingChange));
+    if (pendingPurge) await completePurge(handle, pendingPurge);
+    return handle;
+  });
   const approvalGate = buildMemoryApprovalGate(config.approvals);
 
   async function requireWriteApproval(
-    operation: "write" | "edit" | "delete",
+    operation: MemoryChangeOperation | "purge",
     key: string
   ): Promise<ApprovalEvaluation> {
     const evaluation = await approvalGate.evaluate({
@@ -269,135 +319,175 @@ export async function createMemoryTools(config: MemoryToolsConfig): Promise<Memo
 
   async function read<TValue = unknown>(key: string): Promise<MemoryRecord<TValue> | null> {
     assertNonEmptyKey(key);
-    const record = await readStoredRecord(recordsDir, key);
-    return record as MemoryRecord<TValue> | null;
+    return withStore(async () => await readStoredRecord(recordsDir, key) as MemoryRecord<TValue> | null);
   }
 
-  async function write<TValue = unknown>(key: string, value: TValue): Promise<MemoryRecord<TValue>> {
-    assertNonEmptyKey(key);
-    try {
-      await requireWriteApproval("write", key);
-      const current = await readStoredRecord(recordsDir, key);
-      const timestamp = nowIso();
-      const next: MemoryRecord<TValue> = {
-        key,
-        value,
-        created_at: current ? current.created_at : timestamp,
-        updated_at: timestamp
-      };
+  async function withStore<T>(operation: () => Promise<T>): Promise<T> {
+    return withMemoryLock(root, async () => {
+      await assertNoPendingMemoryOperation(historyHandle);
+      return operation();
+    });
+  }
 
-      await writeStoredRecord(recordsDir, next as MemoryRecord<unknown>);
-      await appendMemoryHistoryRecord(historyHandle, {
-        operation: "write",
-        key,
-        previous_state: current ? current.value : null,
-        next_state: value
-      });
+  async function completeChange(handle: MemoryHistoryHandle, change: PendingChange): Promise<void> {
+    if (change.next) await writeStoredRecord(recordsDir, change.next);
+    else await deleteStoredRecord(recordsDir, change.history.key);
+    await commitMemoryHistoryRecord(handle, change.history);
+    await finishMemoryChange(handle);
+  }
 
-      emitAuditLog({
-        category: "memory",
-        action: "write",
-        outcome: "success",
-        target: key
-      });
-
-      return next;
-    } catch (error) {
-      emitAuditLog({
-        category: "memory",
-        action: "write",
-        outcome: "failure",
-        target: key,
-        diagnostics: toErrorDiagnostics(error)
-      });
-      throw error;
+  async function completePurge(handle: MemoryHistoryHandle, key: string): Promise<boolean> {
+    await deleteStoredRecord(recordsDir, key);
+    const prefix = `${encodedFileName(key)}.`;
+    for (const file of await fs.readdir(recordsDir)) {
+      if (file.startsWith(prefix) && file.endsWith(".tmp")) {
+        await fs.rm(path.join(recordsDir, file), { force: true });
+      }
     }
+    const removedUnapplied = await purgeUnappliedRecord(root, key);
+    await finishMemoryPurge(handle, key);
+    return removedUnapplied;
+  }
+
+  async function purge(key: string): Promise<boolean> {
+    assertNonEmptyKey(key);
+    await requireWriteApproval("purge", key);
+    return withStore(async () => {
+      const hadRecord = await readStoredRecord(recordsDir, key);
+      const hadRevisions = (await readMemoryHistory(historyHandle, { key, limit: 1 })).length > 0;
+      await startMemoryPurge(historyHandle, key);
+      const removedUnapplied = await completePurge(historyHandle, key);
+      emitAuditLog({ category: "memory", action: "purge", outcome: "success" });
+      return !!hadRecord || hadRevisions || removedUnapplied;
+    });
+  }
+
+  async function mutate<T>(key: string, operation: () => Promise<T>): Promise<T> {
+    const recordPath = path.join(recordsDir, encodedFileName(key));
+    if (activeMutations.has(recordPath)) {
+      throw new MemoryConflictError("A concurrent Memory operation is changing this record.");
+    }
+    activeMutations.add(recordPath);
+    try {
+      return await operation();
+    } finally {
+      activeMutations.delete(recordPath);
+    }
+  }
+
+  async function changeRecord<TValue>(
+    key: string,
+    operation: MemoryChangeOperation,
+    resolveValue: (current: MemoryRecord | null) => Promise<TValue>,
+    version?: string,
+    signal?: AbortSignal,
+    expectedRevision?: string | null,
+    proposedRevision?: string
+  ): Promise<MemoryRecord<TValue> | null> {
+    assertNonEmptyKey(key);
+    return mutate(key, async () => {
+      try {
+        const snapshot = await withStore(async () => ({
+          record: await readStoredRecord(recordsDir, key),
+          purgeGeneration: await readPurgeGeneration(historyHandle)
+        }));
+        const current = snapshot.record;
+        if (expectedRevision !== undefined && expectedRevision !== (current?.revision ?? current?.updated_at ?? null)) {
+          throw new MemoryConflictError();
+        }
+        if (!current && operation === "delete") return null;
+        if (!current && operation === "edit") throw new Error(`Cannot edit missing memory key: ${key}`);
+
+        await requireWriteApproval(operation, key);
+        return await withStore(async () => {
+          if (snapshot.purgeGeneration !== await readPurgeGeneration(historyHandle) ||
+              !isDeepStrictEqual(current, await readStoredRecord(recordsDir, key))) {
+            throw new MemoryConflictError();
+          }
+          await assertMemoryHistoryReady(historyHandle);
+          const changeId = proposedRevision && `chg_${proposedRevision}`;
+          if (changeId && (await readMemoryHistory(historyHandle)).some((record) => record.id === changeId)) {
+            throw new MemoryConflictError("The proposed Memory revision is already committed.");
+          }
+          const timestamp = nowIso();
+          const next = operation === "delete" ? null : {
+            key,
+            value: await resolveValue(current),
+            created_at: current?.created_at ?? timestamp,
+            updated_at: timestamp,
+            revision: proposedRevision ?? randomUUID()
+          };
+          const change = {
+            next,
+            history: newMemoryHistoryRecord({
+              operation, key,
+              previous_state: current ? current.value : null,
+              next_state: next ? next.value : null,
+              restored_from: version
+            })
+          };
+          if (changeId) change.history.id = changeId;
+          await startMemoryChange(historyHandle, change, signal);
+          await completeChange(historyHandle, change);
+          emitAuditLog({ category: "memory", action: operation, outcome: "success", target: key });
+          return next ?? (current as MemoryRecord<TValue>);
+        });
+      } catch (error) {
+        emitAuditLog({
+          category: "memory",
+          action: operation,
+          outcome: "failure",
+          target: key,
+          diagnostics: toErrorDiagnostics(error)
+        });
+        throw error;
+      }
+    });
+  }
+
+  async function saveRecord<TValue>(
+    key: string,
+    operation: "write" | "edit" | "restore",
+    resolveValue: (current: MemoryRecord | null) => Promise<TValue>,
+    version?: string,
+    signal?: AbortSignal,
+    expectedRevision?: string | null,
+    proposedRevision?: string
+  ): Promise<MemoryRecord<TValue>> {
+    const saved = await changeRecord(key, operation, resolveValue, version, signal, expectedRevision, proposedRevision);
+    if (!saved) throw new Error("Memory record could not be saved.");
+    return saved;
+  }
+
+  async function write<TValue = unknown>(key: string, value: TValue, expectedRevision?: string | null,
+    proposedRevision?: string): Promise<MemoryRecord<TValue>> {
+    if (proposedRevision !== undefined && !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(proposedRevision)) {
+      throw new Error("A proposed Memory revision must be a UUIDv4.");
+    }
+    return saveRecord(key, "write", async () => value, undefined, undefined, expectedRevision, proposedRevision);
   }
 
   async function edit<TValue = unknown>(key: string, patch: MemoryEditPatch): Promise<MemoryRecord<TValue>> {
-    assertNonEmptyKey(key);
-    try {
-      const current = await readStoredRecord(recordsDir, key);
-      if (!current) {
-        throw new Error(`Cannot edit missing memory key: ${key}`);
-      }
-
-      await requireWriteApproval("edit", key);
-      const mergedValue = mergePatch(current.value, patch) as TValue;
-      const next: MemoryRecord<TValue> = {
-        key,
-        value: mergedValue,
-        created_at: current.created_at,
-        updated_at: nowIso()
-      };
-
-      await writeStoredRecord(recordsDir, next as MemoryRecord<unknown>);
-      await appendMemoryHistoryRecord(historyHandle, {
-        operation: "edit",
-        key,
-        previous_state: current.value,
-        next_state: mergedValue
-      });
-
-      emitAuditLog({
-        category: "memory",
-        action: "edit",
-        outcome: "success",
-        target: key
-      });
-
-      return next;
-    } catch (error) {
-      emitAuditLog({
-        category: "memory",
-        action: "edit",
-        outcome: "failure",
-        target: key,
-        diagnostics: toErrorDiagnostics(error)
-      });
-      throw error;
-    }
+    return saveRecord(key, "edit", async (current) => mergePatch(current?.value, patch) as TValue);
   }
 
-  async function remove(key: string): Promise<boolean> {
-    assertNonEmptyKey(key);
-    try {
-      const current = await readStoredRecord(recordsDir, key);
-      if (!current) {
-        return false;
+  async function remove(key: string, expectedRevision?: string | null): Promise<boolean> {
+    return (await changeRecord(key, "delete", async () => null, undefined, undefined, expectedRevision)) !== null;
+  }
+
+  async function restore<TValue = unknown>(key: string, version: string): Promise<MemoryRecord<TValue>> {
+    return saveRecord(key, "restore", async () => {
+      const versions = await readMemoryHistory(historyHandle, { key });
+      const previous = versions.find((record) => record.id === version);
+      if (!previous || previous.operation === "delete" || !Object.prototype.hasOwnProperty.call(previous, "next_state")) {
+        throw new MemoryVersionNotFoundError();
       }
-
-      await requireWriteApproval("delete", key);
-      await deleteStoredRecord(recordsDir, key);
-      await appendMemoryHistoryRecord(historyHandle, {
-        operation: "delete",
-        key,
-        previous_state: current.value,
-        next_state: null
-      });
-
-      emitAuditLog({
-        category: "memory",
-        action: "delete",
-        outcome: "success",
-        target: key
-      });
-
-      return true;
-    } catch (error) {
-      emitAuditLog({
-        category: "memory",
-        action: "delete",
-        outcome: "failure",
-        target: key,
-        diagnostics: toErrorDiagnostics(error)
-      });
-      throw error;
-    }
+      return previous.next_state as TValue;
+    }, version);
   }
 
   async function list<TValue = unknown>(query: MemoryListQuery = {}): Promise<MemoryRecord<TValue>[]> {
-    const all = await readAllRecords(recordsDir);
+    const all = await withStore(() => readAllRecords(recordsDir));
     const filtered = query.prefix
       ? all.filter((record) => record.key.startsWith(query.prefix ?? ""))
       : all;
@@ -410,7 +500,7 @@ export async function createMemoryTools(config: MemoryToolsConfig): Promise<Memo
       return [];
     }
 
-    const all = await readAllRecords(recordsDir);
+    const all = await withStore(() => readAllRecords(recordsDir));
     const matching = all.filter((record) => {
       const keyText = record.key.toLowerCase();
       const valueText = serializeForSearch(record.value).toLowerCase();
@@ -422,12 +512,12 @@ export async function createMemoryTools(config: MemoryToolsConfig): Promise<Memo
   }
 
   async function history(query: MemoryHistoryQuery = {}): Promise<MemoryHistoryRecord[]> {
-    return readMemoryHistory(historyHandle, query);
+    return withStore(() => readMemoryHistory(historyHandle, query));
   }
 
   async function exportOperation(): Promise<MemoryExportPayload> {
     try {
-      const payload = await exportMemoryData({ memory_root: config.memory_root });
+      const payload = await exportMemoryData({ memory_root: root });
       emitAuditLog({
         category: "memory",
         action: "export",
@@ -452,14 +542,22 @@ export async function createMemoryTools(config: MemoryToolsConfig): Promise<Memo
   async function saveConversation(
     conversationId: string,
     messages: CanonicalMessage[],
-    metadata: Record<string, unknown> = {}
+    metadata: Record<string, unknown> = {},
+    expectedRevision?: string,
+    signal?: AbortSignal
   ): Promise<MemoryRecord<ConversationRecord>> {
     const conversationValue: ConversationRecord = {
       conversation_id: conversationId,
       messages,
       metadata
     };
-    return write<ConversationRecord>(toConversationKey(conversationId), conversationValue);
+    return saveRecord(toConversationKey(conversationId), "write", async (current) => {
+      if (expectedRevision !== undefined &&
+          expectedRevision !== (current?.revision ?? current?.updated_at)) {
+        throw new MemoryConflictError("The conversation changed while this turn was pending.");
+      }
+      return conversationValue;
+    }, undefined, signal);
   }
 
   async function getConversation(
@@ -472,11 +570,14 @@ export async function createMemoryTools(config: MemoryToolsConfig): Promise<Memo
     conversationId: string,
     message: CanonicalMessage
   ): Promise<MemoryRecord<ConversationRecord>> {
-    const existing = await getConversation(conversationId);
-    const nextMessages = existing ? [...existing.value.messages, message] : [message];
-    const existingMetadata = existing ? existing.value.metadata : {};
-
-    return saveConversation(conversationId, nextMessages, existingMetadata);
+    return saveRecord(toConversationKey(conversationId), "write", async (record) => {
+      const existing = record as MemoryRecord<ConversationRecord> | null;
+      return {
+        conversation_id: conversationId,
+        messages: [...(existing?.value.messages ?? []), message],
+        metadata: existing?.value.metadata ?? {}
+      };
+    });
   }
 
   return {
@@ -484,6 +585,8 @@ export async function createMemoryTools(config: MemoryToolsConfig): Promise<Memo
     write,
     edit,
     delete: remove,
+    purge,
+    restore,
     search,
     list,
     history,

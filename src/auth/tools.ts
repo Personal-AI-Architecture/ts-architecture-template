@@ -22,7 +22,7 @@ export interface AuthCheckResult extends AuthorizationResult {
 }
 
 export interface AuthTools {
-  auth_whoami(input?: { request?: AuthRequest }): Promise<AuthWhoAmIResult>;
+  auth_whoami(input?: { request?: AuthRequest; actor_id?: string }): Promise<AuthWhoAmIResult>;
   auth_check(input: AuthCheckInput): Promise<AuthCheckResult>;
   auth_export(): Promise<AuthExportPayload>;
 }
@@ -34,10 +34,7 @@ export function createAuthTools(provider: AuthProvider): AuthTools {
 
   async function resolveActor(input: AuthCheckInput): Promise<AuthActor | null> {
     if (input.request) {
-      const actorFromRequest = await provider.authenticate(input.request);
-      if (actorFromRequest) {
-        return actorFromRequest;
-      }
+      return provider.authenticate(input.request);
     }
 
     if (input.actor_id) {
@@ -47,8 +44,9 @@ export function createAuthTools(provider: AuthProvider): AuthTools {
     return null;
   }
 
-  async function authWhoAmI(input: { request?: AuthRequest } = {}): Promise<AuthWhoAmIResult> {
-    const actor = input.request ? await provider.authenticate(input.request) : null;
+  async function authWhoAmI(input: { request?: AuthRequest; actor_id?: string } = {}): Promise<AuthWhoAmIResult> {
+    const actor = input.request ? await provider.authenticate(input.request)
+      : input.actor_id ? await provider.findActor(input.actor_id) : null;
     return {
       authenticated: Boolean(actor),
       actor: provider.whoami(actor)
@@ -61,10 +59,12 @@ export function createAuthTools(provider: AuthProvider): AuthTools {
     }
 
     const actor = await resolveActor(input);
-    const authorization = await provider.authorize(actor, {
+    const access = {
       resource: input.resource,
       action: input.action
-    });
+    };
+    const authorization = !input.request && actor ? await provider.inspectAuthorization(actor.actor_id, access)
+      : await provider.authorize(actor, access);
 
     return {
       ...authorization,

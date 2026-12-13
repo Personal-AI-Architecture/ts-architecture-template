@@ -1,5 +1,33 @@
 export type ApprovalMode = "enforced" | "disabled";
 
+export type ApprovalChoice = "approved" | "denied" | "cancelled";
+
+export interface PendingToolApproval {
+  request_id: string;
+  tool_call_id: string;
+  actor_id: string;
+  tool_name: string;
+  summary: string;
+  status: "pending";
+  created_at: string;
+  expires_at: string;
+  correlation_id: string;
+}
+
+export interface TerminalToolApproval {
+  request_id: string;
+  actor_id: string;
+  decided_by?: string;
+  decision: ApprovalChoice | "expired";
+  reason?: string;
+  decided_at: string;
+  correlation_id: string;
+}
+
+export type ToolApprovalEvent =
+  | { event: "approval-request"; data: PendingToolApproval }
+  | { event: "approval-result"; data: TerminalToolApproval };
+
 export interface ApprovalRequestPayload {
   approval_id: string;
   action: string;

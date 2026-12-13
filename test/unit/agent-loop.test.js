@@ -27,6 +27,7 @@ after(() => {
 
 const { createAgentLoop, createAgentLoopChatHandler } = require("../../src/agent-loop/index.ts");
 const { createToolExecutor } = require("../../src/agent-loop/tool-executor.ts");
+const { createOpenAICompatibleAdapter } = require("../../src/adapters/openai-compatible.ts");
 
 const configuredTool = {
   name: "configured_tool",
@@ -144,10 +145,10 @@ test("agent loop preserves text emitted in the same turn as tool calls", async (
 
   assert.equal(recording.calls.length, 2);
   assert.equal(recording.calls[1].messages[1].role, "assistant");
-  assert.equal(recording.calls[1].messages[1].content, "Let me check that.");
-  assert.equal(recording.calls[1].messages[1].tool_calls[0].id, "call-1");
+  assert.deepEqual(recording.calls[1].messages[1].content[0], { type: "text", text: "Let me check that." });
+  assert.equal(recording.calls[1].messages[1].content[1].id, "call-1");
   assert.equal(recording.calls[1].messages[2].role, "tool");
-  assert.equal(recording.calls[1].messages[2].tool_call_id, "call-1");
+  assert.equal(recording.calls[1].messages[2].content[0].tool_call_id, "call-1");
 
   assert.deepEqual(
     events.map((event) => event.event),
@@ -247,6 +248,56 @@ test("agent loop executes multiple tool calls in parallel within one turn", asyn
   assert.equal(events[events.length - 1].event, "done");
 });
 
+test("live provider frames retain assistant text and both interleaved tool calls", async () => {
+  const requests = [];
+  const tools = ["a", "b"].map((name) => ({
+    ...configuredTool, name: `lookup_${name}`, source: `source-${name}`
+  }));
+  const adapter = createOpenAICompatibleAdapter({
+    provider_profiles: { local: {
+      base_url: "http://provider.local/v1", model_context_limits: { mock: 8192 }
+    } },
+    fetcher: async (_url, init) => {
+      requests.push(JSON.parse(init.body));
+      const choices = requests.length === 1 ? [
+        { delta: { content: "Looking up both. ", tool_calls: [
+          { id: "call-a", index: 0, function: { name: "lookup_a", arguments: '{"value":' } },
+          { id: "call-b", index: 1, function: { name: "lookup_b", arguments: '{"value":' } }
+        ] } },
+        { delta: { tool_calls: [
+          { index: 1, function: { arguments: '2}' } },
+          { index: 0, function: { arguments: '1}' } }
+        ] }, finish_reason: "tool_calls" }
+      ] : [{ delta: { content: "Both results received." }, finish_reason: "stop" }];
+      return new Response(choices.map((choice) =>
+        `data: ${JSON.stringify({ choices: [choice] })}\n\n`
+      ).join(""), { headers: { "Content-Type": "text/event-stream" } });
+    }
+  });
+  const loop = createAgentLoop({
+    model_adapter: adapter,
+    tools,
+    tool_executor: createToolExecutor({
+      tools, handlers: { lookup_a: (input) => input.value, lookup_b: (input) => input.value }
+    })
+  });
+  const events = await collectEvents(loop.run({
+    model: "mock", provider: "local",
+    messages: [{ role: "user", content: "Use both tools" }],
+    metadata: { correlation_id: "corr-batched" }
+  }));
+
+  assert.deepEqual(events.filter(({ event }) => event === "tool-call")
+    .map(({ data }) => [data.id, data.source_id, data.arguments.value]).sort(),
+    [["call-a", "source-a", 1], ["call-b", "source-b", 2]]);
+  assert.deepEqual(events.filter(({ event }) => event === "tool-result")
+    .map(({ data }) => [data.id, data.source_id, data.output]),
+    [["call-a", "source-a", "1"], ["call-b", "source-b", "2"]]);
+  assert.deepEqual(requests[1].messages[1].content, [{ type: "text", text: "Looking up both. " }]);
+  assert.deepEqual(requests[1].messages.slice(2).map((message) => message.tool_call_id), ["call-a", "call-b"]);
+  assert.equal(events.at(-1).event, "done");
+});
+
 test("agent loop emits provider_error when adapter throws", async () => {
   const loop = createAgentLoop({
     model_adapter: {
@@ -296,7 +347,7 @@ test("agent loop emits context_overflow for context limit failures", async () =>
   assert.equal(events[0].data.code, "context_overflow");
 });
 
-test("agent loop emits approval semantics before tool_error on denied write tool", async () => {
+test("agent loop reports a denied write tool to the client and to the next model call", async () => {
   const writeTool = {
     type: "function",
     source: "memory",
@@ -308,7 +359,7 @@ test("agent loop emits approval semantics before tool_error on denied write tool
     }
   };
 
-  const recording = createRecordingAdapter(() => [
+  const recording = createRecordingAdapter((turn) => turn > 0 ? [{ type: "done" }] : [
     {
       type: "tool-call",
       delta: {
@@ -345,8 +396,11 @@ test("agent loop emits approval semantics before tool_error on denied write tool
   assert.equal(events[1].data.error, "approval_denied");
   assert.equal(typeof events[1].data.approval_request.approval_id, "string");
   assert.equal(events[1].data.approval_result.approved, false);
-  assert.equal(events[2].event, "error");
-  assert.equal(events[2].data.code, "tool_error");
+  assert.equal(events[2].event, "done");
+  assert.deepEqual(recording.calls[1].messages.at(-1), {
+    role: "tool",
+    content: [{ type: "tool_result", tool_call_id: "write-1", result: { error: "approval_denied" }, is_error: true }]
+  });
 });
 
 test("Agent Loop chat handler enforces internal POST /agent-loop/chat semantics", async () => {

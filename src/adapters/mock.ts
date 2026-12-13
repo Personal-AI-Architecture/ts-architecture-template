@@ -1,7 +1,9 @@
+import { randomUUID } from "node:crypto";
 import {
   type CanonicalMessage,
   type ModelAdapter,
   type ModelChatRequest,
+  type ModelMessage,
   type ModelStreamChunk,
   normalizeToolDefinition
 } from "../types/contracts";
@@ -14,11 +16,14 @@ export interface MockAdapterConfig {
 
 const DEFAULT_TOOL_TRIGGERS = ["tool", "call", "invoke", "use"];
 
-function textFromMessage(message: CanonicalMessage | undefined): string {
-  if (!message || typeof message.content !== "string") {
-    return "";
-  }
-  return message.content.trim();
+function textFromMessage(message: CanonicalMessage | ModelMessage | undefined): string {
+  if (!message) return "";
+  if (typeof message.content === "string") return message.content.trim();
+  return message.content.flatMap((part) => {
+    if (part.type === "text") return [part.text];
+    if (part.type === "tool_result") return [JSON.stringify(part.result) ?? ""];
+    return [];
+  }).join("\n").trim();
 }
 
 function toTextChunks(value: string): string[] {
@@ -49,7 +54,7 @@ function toTextChunks(value: string): string[] {
 }
 
 function shouldEmitToolCall(request: ModelChatRequest, triggers: string[]): boolean {
-  if (request.tools.length === 0) {
+  if (request.tools.length === 0 || request.messages[request.messages.length - 1]?.role !== "user") {
     return false;
   }
 
@@ -58,17 +63,12 @@ function shouldEmitToolCall(request: ModelChatRequest, triggers: string[]): bool
   return triggers.some((trigger) => content.includes(trigger.toLowerCase()));
 }
 
-function containsDoneChunk(chunks: ModelStreamChunk[]): boolean {
-  return chunks.some((chunk) => chunk.type === "done");
-}
-
 async function* streamScriptedChunks(chunks: ModelStreamChunk[]): AsyncGenerator<ModelStreamChunk> {
   for (const chunk of chunks) {
     yield chunk;
+    if (chunk.type === "done" || chunk.type === "error") return;
   }
-  if (!containsDoneChunk(chunks)) {
-    yield { type: "done" };
-  }
+  yield { type: "done", delta: { finish_reason: "stop" } };
 }
 
 function responseTextForRequest(request: ModelChatRequest, configured: string | undefined): string {
@@ -76,8 +76,8 @@ function responseTextForRequest(request: ModelChatRequest, configured: string | 
     return configured;
   }
 
-  const lastToolMessage = [...request.messages].reverse().find((message) => message.role === "tool");
-  if (lastToolMessage) {
+  const lastToolMessage = request.messages[request.messages.length - 1];
+  if (lastToolMessage?.role === "tool") {
     return `Tool result received: ${textFromMessage(lastToolMessage)}`;
   }
 
@@ -100,45 +100,52 @@ export function createMockAdapter(config: MockAdapterConfig = {}): ModelAdapter 
         return;
       }
 
+      for (const message of request.messages) {
+        if (!Array.isArray(message.content)) continue;
+        const unsupported = message.content.find((part) => part.type === "image" || part.type === "file");
+        if (unsupported) {
+          yield { type: "error", delta: { code: "capability_unsupported", capability: `${unsupported.type}_input`,
+            message: "The local mock supports text and tool results." } };
+          return;
+        }
+      }
+
       if (shouldEmitToolCall(request, toolCallTriggers)) {
-        const selectedTool = request.tools[0];
+        const text = textFromMessage(request.messages[request.messages.length - 1]).toLowerCase();
+        const tools = request.tools.map(normalizeToolDefinition);
+        const selectedTool = tools.find((tool) => tool && text.includes(tool.name.toLowerCase())) ?? tools[0];
         yield {
           type: "tool-call",
           delta: {
-            id: "mock-tool-call-1",
-            name: normalizeToolDefinition(selectedTool)?.name ?? "",
-            arguments: JSON.stringify({ input: "mock" })
+            id: `mock-${randomUUID()}`,
+            name: selectedTool?.name ?? "",
+            arguments: { input: "mock" },
+            source_id: selectedTool?.source ?? "internal"
           }
         };
 
         yield {
           type: "text-delta",
           delta: {
-            text: `Calling tool ${normalizeToolDefinition(selectedTool)?.name ?? "tool"}`
+            content: `Calling tool ${selectedTool?.name ?? "tool"}`
           }
         };
 
-        yield { type: "done" };
+        yield { type: "done", delta: { finish_reason: "tool_calls" } };
         return;
       }
 
       const text = responseTextForRequest(request, config.response_text);
-      const chunks = toTextChunks(text);
-      if (chunks.length === 0) {
-        yield { type: "done" };
-        return;
-      }
-
-      for (const chunk of chunks) {
+      for (const chunk of toTextChunks(text)) {
         yield {
           type: "text-delta",
           delta: {
-            text: chunk
+            content: chunk
           }
         };
       }
 
-      yield { type: "done" };
+      yield { type: "done", delta: { finish_reason: "stop" } };
     }
   };
 }

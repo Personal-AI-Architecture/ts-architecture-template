@@ -2,7 +2,7 @@
   "name": "ts-architecture-template",
   "language": "typescript",
   "root": ".",
-  "live": { "start": "node scripts/serve.js", "preference_path": "/owner/preferences" },
+  "live": { "start": "node scripts/serve.js", "preference_path": "/owner/preferences", "export_path": "/owner/memory/export" },
   "contracts": {
     "lock_file": "paa.lock.json"
   },

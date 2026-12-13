@@ -151,8 +151,9 @@ Then <expected behavior>
 ## Technical Context
 
 ### Integration points
-- Which contracts does this feature use or extend? (Gateway API, Model API,
-  any internal contracts in the template)
+- Which pinned contracts does this feature use? Link the relevant Gateway,
+  Model API or internal handoff definition from the [contract map](../README.md).
+- Does it need an allowed extension field or its own tool or adapter format?
 - Which adapters are touched? (mock, OpenAI-compatible, custom)
 - Any new schemas, endpoints, or tool definitions?
 
