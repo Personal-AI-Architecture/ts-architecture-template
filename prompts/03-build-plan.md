@@ -42,8 +42,8 @@ Your task:
    with externals (Models / Clients / Tools) plugged in via the existing
    contracts and adapters. Pin versions of any new dependencies.
 5. **Identify drift risks before designing.** For each PAA component
-   this build touches, read the corresponding drift-guard at
-   `docs/blueprints/drift/<Component>-drift-guard.md` in the reference
+   this build touches, read the corresponding review checklist at
+   `conformance/review-checklists/<component>-review.md` in the reference
    repo. List the drift patterns that apply to this build in the Drift
    Considerations section, and add success criteria that detect them
    where possible. AI agents introduce drift constantly — the build
@@ -84,7 +84,7 @@ existing PAA components.>
 #### 1. <Component name — e.g., Agent Loop>
 - Purpose in this feature: <what it does>
 - Files: <which files in the template are modified or added>
-- Contract changes: <if any contracts are extended>
+- Contract checks: <which pinned contracts or supported extension fields this component uses>
 
 #### 2. <Component name>
 - ...
@@ -165,8 +165,8 @@ existing PAA components.>
 
 ### Contracts & Schemas (if applicable)
 
-<Describe any new contracts or extensions to existing ones. Reference the
-contract files in the reference repo when applicable.>
+<Link the pinned PAA contracts this feature uses. Document local tool or
+adapter schemas and allowed extension fields alongside their verification.>
 
 ### Adapters & Externals (if applicable)
 
@@ -178,7 +178,7 @@ contract files in the reference repo when applicable.>
 
 > Drift = the agent introduces patterns that violate component boundaries or contract shapes (e.g., product-specific logic in the Agent Loop, request metadata as runtime config, bypassing Auth, inlining provider logic). For each component this build touches, identify the drift patterns most likely to apply and how the build plan defends against them.
 
-> Source: `docs/blueprints/drift/<Component>-drift-guard.md` in the reference repo. Read the relevant drift-guards before filling this in.
+> Source: `conformance/review-checklists/<component>-review.md` in the reference repo. Read the relevant drift-guards before filling this in.
 
 | Component | Drift Pattern | How We Prevent It |
 |---|---|---|
@@ -258,7 +258,7 @@ Common things to push back on:
 - *"Phase N's verification is too vague — give me an exact command."*
 - *"You skipped tests-first inside Phase N — write the tests first."*
 - *"You introduced a dependency the spec didn't mention — justify or remove."*
-- *"You skipped the drift-guards. Read `docs/blueprints/drift/<Component>-drift-guard.md` for each component and fill in the Drift Considerations section."*
+- *"You skipped the drift-guards. Read `conformance/review-checklists/<component>-review.md` for each component and fill in the Drift Considerations section."*
 
 For complex features (security-sensitive, multiple components, lots of invariants), it's worth running an explicit test-plan pass before the build — see [`05-test.md`](05-test.md) Part A. For most builds, the test commands embedded in the build plan's success criteria are enough.
 

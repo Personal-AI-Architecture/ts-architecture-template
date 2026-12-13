@@ -100,7 +100,7 @@ npm run check:conformance
 
 ## Drift Tests
 
-> From build-plan.md's Drift Considerations section. For each drift pattern flagged, define a test that catches it. Source: `docs/blueprints/drift/<Component>-drift-guard.md` in the reference repo (auto-check assertions).
+> From build-plan.md's Drift Considerations section. For each drift pattern flagged, define a test that catches it. Source: `conformance/review-checklists/<component>-review.md` in the pinned reference checkout.
 
 | # | Component | Drift Pattern | Test | Expected Result |
 |---|---|---|---|---|
@@ -163,9 +163,9 @@ Independent verification rules:
 Always-run baseline (run these regardless of phase):
 - `npm run check:conformance` — the architecture's safety net. If this
   fails, the build introduced drift; do NOT mark the phase complete.
-- Drift-guard checks for any component this phase touched. The
+- Review checklist checks for any component this phase touched. The
   build-plan's Drift Considerations section names them; the underlying
-  patterns live in `docs/blueprints/drift/<Component>-drift-guard.md`
+  patterns live in `conformance/review-checklists/<component>-review.md`
   in the reference repo. If any drift-guard check fails, run step 6
   (Loop) — the build plan's defenses missed something.
 - If `test-plan.md` exists, also run the baseline checks listed there.

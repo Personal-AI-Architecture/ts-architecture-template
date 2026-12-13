@@ -9,22 +9,24 @@ import {
   type AgentLoopActorHeaders,
   type AgentLoopChatRequest,
   type AgentLoopStreamEvent,
+  type AuthContext,
   type CanonicalMessage,
   type ContentPart,
   type GatewayPublicMessageRequest,
   type GatewayStreamEvent,
   type ToolDefinition
 } from "../types/contracts";
-import { DEFAULT_CONTEXT_LIMITS, modelLimit, selectCompleteTurns, type ContextLimits } from "../types/context";
-import { emitAuditLog } from "../types/audit";
+import { contextCost, DEFAULT_CONTEXT_LIMITS, modelLimit, selectCompleteTurns, type ContextLimits } from "../types/context";
+import { AuditUnavailableError, emitAuditLog } from "../types/audit";
 import { toErrorDiagnostics, toSafeClientMessage } from "../types/safety";
-import { type GatewayConversationStore } from "./conversation-store";
+import { GatewayConversationNotFoundError, type GatewayConversationStore, type GatewayTurnOutcome } from "./conversation-store";
 
 export interface GatewayAgentLoopHandlerRequest {
   method: string;
   path: string;
   headers?: Record<string, string | string[] | undefined>;
   body: AgentLoopChatRequest;
+  signal?: AbortSignal;
 }
 
 export interface GatewayAgentLoopHandler {
@@ -37,6 +39,8 @@ export interface GatewayRouteRequest {
   path: string;
   headers?: Record<string, string | string[] | undefined>;
   body?: unknown;
+  auth_context?: AuthContext;
+  signal?: AbortSignal;
 }
 
 export interface GatewayRouteResponse {
@@ -55,9 +59,15 @@ export interface GatewayRoutesConfig {
   agent_loop_handler: GatewayAgentLoopHandler;
   current_model?: () => string;
   current_provider?: () => string;
-  current_selection?: () => Promise<{ model: string; provider: string }>;
+  current_selection?: () => Promise<{
+    model: string;
+    provider: string;
+    unavailable?: boolean;
+    disclosure?: { destination: string; location: "local" | "remote"; message: string };
+  }>;
   context_limits?: ContextLimits;
   context_tools?: ToolDefinition[];
+  require_auth_context?: boolean;
 }
 
 const STREAM_HEADERS: Record<string, string> = {
@@ -77,6 +87,16 @@ function createIdentifier(prefix: string): string {
 
 function isObjectLike(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function isAbsoluteUri(value: unknown): boolean {
+  if (typeof value !== "string" || /\s/.test(value)) return false;
+  try {
+    new URL(value);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function normalizeMethod(value: string | undefined): string {
@@ -196,7 +216,11 @@ function parsePublicMessageRequest(
         : null;
     if (!allowed || Object.keys(part).some((key) => !allowed.has(key))) return true;
     if (part.type === "text") return typeof part.text !== "string";
-    if (part.type === "image" || part.type === "file") return typeof part.url !== "string";
+    if (part.type === "image" || part.type === "file") {
+      return !isAbsoluteUri(part.url) ||
+        ("name" in part && typeof part.name !== "string") ||
+        ("mime_type" in part && typeof part.mime_type !== "string");
+    }
     return true;
   })) {
     return {
@@ -240,15 +264,31 @@ function toCorrelationId(metadata: Record<string, unknown>): string {
   return createIdentifier("corr");
 }
 
-function toSafeErrorEvent(message: string): GatewayStreamEvent {
+function toSafeErrorEvent(message: string, code = "provider_error"): GatewayStreamEvent {
   return {
     event: "error",
     data: {
       _event_type: "error",
-      code: "provider_error",
+      code,
       message: toSafeClientMessage(message, "Model provider failed to complete the stream.")
     }
   };
+}
+
+const AGENT_LOOP_ERROR_CODES = new Set([
+  "provider_error", "model_unavailable", "capability_unsupported", "auth_error",
+  "tool_error", "context_overflow", "context_limit_unknown", "agent_loop_unavailable"
+]);
+
+function classifyStorageError(error: unknown, message: string): { status: number; code: string; message: string } {
+  if (error instanceof AuditUnavailableError) throw error;
+  if (error instanceof GatewayConversationNotFoundError) {
+    return { status: 404, code: "conversation_not_found", message: error.message };
+  }
+  if (isObjectLike(error) && error.error_code === "memory_conflict") {
+    return { status: 409, code: "memory_conflict", message: "Conversation storage changed before the write could complete." };
+  }
+  return { status: 503, code: "storage_error", message };
 }
 
 function cloneEventData(data: unknown): Record<string, unknown> | undefined {
@@ -341,17 +381,40 @@ export function createGatewayRoutes(config: GatewayRoutesConfig): GatewayRoutes 
         message: "Missing required actor headers."
       });
     }
+    if ((config.require_auth_context || request.auth_context) &&
+        request.auth_context?.actor.id !== actorHeaders["X-Actor-ID"]) {
+      return createJsonResponse(401, {
+        code: "unauthenticated",
+        message: "Missing or invalid authenticated actor context."
+      });
+    }
+    if (request.signal?.aborted) {
+      return createJsonResponse(403, { code: "auth_error", message: "The active turn was cancelled." });
+    }
 
     const requestMetadata = parsed.value.metadata ?? {};
     let selectedModel: string;
     let selectedProvider: string;
+    let disclosureHeaders: Record<string, string> = {};
     try {
       const selection = config.current_selection
         ? await config.current_selection()
         : { model: config.current_model?.() ?? "mock", provider: config.current_provider?.() ?? "local" };
       selectedModel = selection.model;
       selectedProvider = selection.provider;
-      if (!selectedModel || !selectedProvider) throw new Error("Missing model or provider preference.");
+      if (("unavailable" in selection && selection.unavailable) || !selectedModel.trim() || !selectedProvider.trim()) {
+        return createJsonResponse(503, {
+          code: "model_unavailable",
+          message: "The selected model is unavailable through the selected provider."
+        });
+      }
+      if ("disclosure" in selection && selection.disclosure) {
+        disclosureHeaders = {
+          "X-PAA-Model-Destination": selection.disclosure.destination,
+          "X-PAA-Model-Location": selection.disclosure.location,
+          "X-PAA-Model-Disclosure": selection.disclosure.message
+        };
+      }
     } catch {
       return createJsonResponse(503, {
         code: "selection_unavailable",
@@ -365,27 +428,40 @@ export function createGatewayRoutes(config: GatewayRoutesConfig): GatewayRoutes 
         message: "No safe context limit for selected provider and model."
       });
     }
-    let conversationId = requestedConversationId;
-    if (!conversationId) {
-      const created = await config.conversation_store.createConversation(requestMetadata);
-      conversationId = created.conversation_id;
-    } else {
-      const exists = await config.conversation_store.hasConversation(conversationId);
-      if (!exists) {
-        return createJsonResponse(404, {
-          code: "conversation_not_found",
-          message: `Conversation ${conversationId} was not found.`
+    const correlationId = request.auth_context?.correlation_id ?? toCorrelationId(requestMetadata);
+    const actorId = actorHeaders["X-Actor-ID"];
+    const contextTools = config.context_tools ?? [];
+    if (contextCost([{ role: "user", content: parsed.value.content }], contextTools) > limit) {
+      return createJsonResponse(422, {
+        code: "context_overflow",
+        message: "Current message exceeds the selected model context window."
+      });
+    }
+    function reportStorageError(error: unknown, message: string) {
+      const failure = classifyStorageError(error, message);
+      if (failure.status !== 404) {
+        emitAuditLog({
+          category: "gateway", action: "storage_failure", outcome: "failure",
+          correlation_id: correlationId, actor_id: actorId, diagnostics: toErrorDiagnostics(error)
         });
       }
+      return failure;
     }
-
-    const userMessage = await config.conversation_store.appendMessage(
-      conversationId,
-      "user",
-      parsed.value.content
-    );
-    const correlationId = toCorrelationId(requestMetadata);
-    const selection = selectCompleteTurns(userMessage.messages, config.context_tools ?? [], limit);
+    let turn;
+    try {
+      request.signal?.throwIfAborted();
+      turn = await config.conversation_store.startTurn(
+        requestedConversationId, parsed.value.content, parsed.value.metadata, request.signal
+      );
+    } catch (error) {
+      if (request.signal?.aborted) {
+        return createJsonResponse(403, { code: "auth_error", message: "The active turn was cancelled." });
+      }
+      const { status, ...failure } = reportStorageError(error, "The message could not be saved in conversation storage.");
+      return createJsonResponse(status, failure);
+    }
+    const conversationId = turn.conversation_id;
+    const selection = selectCompleteTurns(turn.messages, contextTools, limit, turn.incomplete_turns);
     if (!selection) {
       return createJsonResponse(422, {
         code: "context_overflow",
@@ -396,6 +472,7 @@ export function createGatewayRoutes(config: GatewayRoutesConfig): GatewayRoutes 
     const agentLoopRequest: GatewayAgentLoopHandlerRequest = {
       method: "POST",
       path: "/agent-loop/chat",
+      signal: request.signal,
       headers: {
         "X-Actor-ID": actorHeaders["X-Actor-ID"],
         "X-Actor-Permissions": actorHeaders["X-Actor-Permissions"]
@@ -404,7 +481,7 @@ export function createGatewayRoutes(config: GatewayRoutesConfig): GatewayRoutes 
         messages: selection.messages,
         model: selectedModel,
         provider: selectedProvider,
-        auth_context: {
+        auth_context: request.auth_context ?? {
           actor: { id: actorHeaders["X-Actor-ID"], type: "owner", display_name: actorHeaders["X-Actor-ID"], status: "active", created: new Date().toISOString() },
           authentication_id: createIdentifier("authn"),
           authenticated_at: new Date().toISOString(),
@@ -417,15 +494,16 @@ export function createGatewayRoutes(config: GatewayRoutesConfig): GatewayRoutes 
         }
       }
     };
-    const persistedConversationId = conversationId;
+    const userMessageId = turn.message_id;
+    const legacyChat = request.path.split("?", 1)[0] === "/chat";
 
     const stream = (async function* streamGatewayEvents(): AsyncGenerator<GatewayStreamEvent> {
-      let assistantContent = "";
-      let emittedDone = false;
-      let lastAssistantMessageId: string | undefined;
       const pendingMessages: CanonicalMessage[] = [];
       let assistantParts: ContentPart[] = [];
-      let assistantToolCalls: Record<string, Extract<ContentPart, { type: "tool_call" }>> = {};
+      let agentLoopResponded = false;
+      const pendingCalls = new Map<string, Extract<ContentPart, { type: "tool_call" }>>();
+      const finishedCalls = new Set<string>();
+      let toolResultsStarted = false;
 
       function flushAssistantMessage(force = false): void {
         if (assistantParts.length === 0 && !force) {
@@ -434,36 +512,53 @@ export function createGatewayRoutes(config: GatewayRoutesConfig): GatewayRoutes 
         if (assistantParts.length === 0) {
           assistantParts = [{ type: "text", text: "" }];
         }
-        const toolCalls = Object.values(assistantToolCalls).map((part) => ({
-          id: part.id,
-          source_id: part.source_id,
-          name: part.name,
-          arguments: part.arguments
-        }));
+        const toolCalls = assistantParts.flatMap((part) =>
+          part.type === "tool_call" ? [{ id: part.id, source_id: part.source_id, name: part.name, arguments: part.arguments }] : []);
         pendingMessages.push({
           role: "assistant",
           content: [...assistantParts],
           ...(toolCalls.length > 0 ? { tool_calls: toolCalls } : {})
         });
         assistantParts = [];
-        assistantToolCalls = {};
       }
 
-      async function persistPendingMessages(): Promise<void> {
-        if (pendingMessages.length === 0) {
-          return;
-        }
-        const messagesToPersist = pendingMessages.splice(0, pendingMessages.length);
-        const result = await config.conversation_store.appendMessages(
-          persistedConversationId,
-          messagesToPersist,
-          { model: selectedModel, provider: selectedProvider }
+      async function persistTurn(outcome: GatewayTurnOutcome) {
+        request.signal?.throwIfAborted();
+        return config.conversation_store.finishTurn(
+          conversationId,
+          userMessageId,
+          pendingMessages,
+          outcome,
+          { model: selectedModel, provider: selectedProvider },
+          request.signal
         );
-        for (let index = messagesToPersist.length - 1; index >= 0; index -= 1) {
-          if (messagesToPersist[index].role === "assistant") {
-            lastAssistantMessageId = result.message_ids[index];
-            break;
-          }
+      }
+
+      function cancellationEvent(): GatewayStreamEvent {
+        emitAuditLog({ category: "gateway", action: "turn_cancelled", outcome: "cancelled",
+          correlation_id: correlationId, actor_id: actorId });
+        return toSafeErrorEvent("The active turn was cancelled.", "auth_error");
+      }
+
+      async function failTurn(event: GatewayStreamEvent): Promise<GatewayStreamEvent> {
+        if (request.signal?.aborted) return cancellationEvent();
+        flushAssistantMessage();
+        const rawCode = event.data?.code;
+        const rawCapability = event.data?.capability;
+        const capability = typeof rawCapability === "string" && rawCapability.trim() ? rawCapability : undefined;
+        const code = typeof rawCode === "string" && AGENT_LOOP_ERROR_CODES.has(rawCode) &&
+          (rawCode !== "capability_unsupported" || capability) ? rawCode : "provider_error";
+        const message = toSafeClientMessage(event.data?.message, "Model provider failed to complete the stream.");
+        try {
+          await persistTurn({ status: "failed", code, message });
+          return {
+            event: "error",
+            data: { _event_type: "error", code, message, ...(code === "capability_unsupported" ? { capability } : {}) }
+          };
+        } catch (error) {
+          if (request.signal?.aborted) return cancellationEvent();
+          const storage = reportStorageError(error, "The failed reply could not be saved in conversation storage.");
+          return toSafeErrorEvent(storage.message, storage.code);
         }
       }
 
@@ -475,15 +570,31 @@ export function createGatewayRoutes(config: GatewayRoutesConfig): GatewayRoutes 
               _event_type: "context_notice",
               action: "omitted",
               omitted_turn_count: selection.omitted_turn_count,
-              message: "Older conversation turns were omitted from this reply's working context."
+              message: "Some earlier turns were omitted from this reply's working context."
             }
           };
         }
         for await (const agentLoopEvent of config.agent_loop_handler.handle(agentLoopRequest)) {
+          request.signal?.throwIfAborted();
+          agentLoopResponded = true;
+          if (agentLoopEvent.event === "approval-request" || agentLoopEvent.event === "approval-result") {
+            yield {
+              event: agentLoopEvent.event,
+              data: { ...cloneEventData(agentLoopEvent.data), _event_type: agentLoopEvent.event }
+            };
+            continue;
+          }
+          if (agentLoopEvent.event === "error") {
+            yield await failTurn({ event: "error", data: stripApprovalData(cloneEventData(agentLoopEvent.data)) });
+            return;
+          }
           if (agentLoopEvent.event === "text-delta") {
             const data = cloneEventData(agentLoopEvent.data) ?? {};
+            if (toolResultsStarted && pendingCalls.size > 0) {
+              yield await failTurn(toSafeErrorEvent("The Agent Loop resumed before all tool results arrived."));
+              return;
+            }
             const text = typeof data.text === "string" ? data.text : typeof data.content === "string" ? data.content : "";
-            assistantContent += text;
             appendTextPart(assistantParts, text);
             yield {
               event: "text-delta",
@@ -498,51 +609,52 @@ export function createGatewayRoutes(config: GatewayRoutesConfig): GatewayRoutes 
 
           if (
             agentLoopEvent.event === "tool-call" ||
-            agentLoopEvent.event === "tool-result" ||
-            agentLoopEvent.event === "error"
+            agentLoopEvent.event === "tool-result"
           ) {
             const data = cloneEventData(agentLoopEvent.data);
-            if (agentLoopEvent.event === "tool-call" && data) {
-              const id = typeof data.id === "string" ? data.id : "";
-              const sourceId = typeof data.source_id === "string" ? data.source_id : "";
-              const name = typeof data.name === "string" ? data.name : "";
-              const argumentsValue = isObjectLike(data.arguments) ? data.arguments : {};
-              if (id && sourceId && name) {
-                const part: Extract<ContentPart, { type: "tool_call" }> = {
-                  type: "tool_call",
-                  id,
-                  source_id: sourceId,
-                  name,
-                  arguments: argumentsValue
-                };
-                assistantToolCalls[id] = part;
-                const existingIndex = assistantParts.findIndex(
-                  (candidate) => candidate.type === "tool_call" && candidate.id === id
-                );
-                if (existingIndex >= 0) {
-                  assistantParts[existingIndex] = part;
-                } else {
-                  assistantParts.push(part);
-                }
+            if (agentLoopEvent.event === "tool-call") {
+              const id = typeof data?.id === "string" ? data.id : "";
+              const sourceId = typeof data?.source_id === "string" ? data.source_id : "";
+              const name = typeof data?.name === "string" ? data.name : "";
+              if (!id.trim() || !sourceId.trim() || !name.trim() || !isObjectLike(data?.arguments) ||
+                  finishedCalls.has(id) || pendingCalls.has(id) || (toolResultsStarted && pendingCalls.size > 0)) {
+                yield await failTurn(toSafeErrorEvent("The Agent Loop returned an invalid tool call."));
+                return;
               }
+              const part = { type: "tool_call" as const, id, source_id: sourceId, name, arguments: data.arguments };
+              pendingCalls.set(id, part);
+              assistantParts.push(part);
             }
             if (agentLoopEvent.event === "tool-result") {
+              const id = typeof data?.id === "string" ? data.id : "";
+              const call = pendingCalls.get(id);
+              const isError = typeof data?.error === "string" && data.error.length > 0;
+              const hasOutput = typeof data?.output === "string";
+              const mismatchedCall = !call ||
+                (data?.source_id !== undefined && data.source_id !== call.source_id) ||
+                (data?.name !== undefined && data.name !== call.name);
+              if (!legacyChat && (mismatchedCall || isError === hasOutput)) {
+                yield await failTurn(toSafeErrorEvent("The Agent Loop returned an invalid or unmatched tool result."));
+                return;
+              }
+              pendingCalls.delete(id);
+              finishedCalls.add(id);
+              toolResultsStarted = pendingCalls.size > 0;
               flushAssistantMessage();
-              if (data && typeof data.id === "string" && data.id.length > 0) {
-                const isError = typeof data.error === "string" && data.error.length > 0;
+              if (data && id) {
                 const result = isError ? data.error : parseToolResultOutput(data.output);
                 pendingMessages.push({
                   role: "tool",
-                  tool_call_id: data.id,
+                  tool_call_id: id,
                   content: [{
                     type: "tool_result",
-                    tool_call_id: data.id,
+                    tool_call_id: id,
                     result,
                     ...(isError ? { is_error: true } : {})
                   }]
                 });
               }
-              const approvals = pickApprovalData(data);
+              const approvals = legacyChat ? pickApprovalData(data) : {};
               if (approvals.approval_request) {
                 yield {
                   event: "approval-request",
@@ -561,61 +673,63 @@ export function createGatewayRoutes(config: GatewayRoutesConfig): GatewayRoutes 
               event: agentLoopEvent.event,
               data: { ...(publicData ?? {}), _event_type: agentLoopEvent.event }
             };
-            if (agentLoopEvent.event === "error") {
-              flushAssistantMessage();
-              await persistPendingMessages();
-              return;
-            }
             continue;
           }
 
           if (agentLoopEvent.event === "done") {
-          flushAssistantMessage(assistantContent.length > 0 || pendingMessages.length === 0);
-          await persistPendingMessages();
-          const completionData: Record<string, unknown> = {
-            finish_reason:
-              typeof agentLoopEvent.data?.finish_reason === "string" && agentLoopEvent.data.finish_reason.length > 0
-                ? agentLoopEvent.data.finish_reason
-                : "stop",
-            ...(lastAssistantMessageId ? { message_id: lastAssistantMessageId } : {})
-          };
-          emittedDone = true;
-          yield {
-            event: "done",
-            data: {
-              ...(cloneEventData(agentLoopEvent.data) ?? {}),
-              ...completionData,
-              _event_type: "done"
+            if (pendingCalls.size > 0) {
+              yield await failTurn(toSafeErrorEvent("The Agent Loop ended before all tool results arrived."));
+              return;
             }
-          };
-          return;
+            const lastOutput = pendingMessages[pendingMessages.length - 1];
+            flushAssistantMessage(lastOutput?.role !== "assistant");
+            let result;
+            try {
+              result = await persistTurn({ status: "completed" });
+            } catch (error) {
+              if (request.signal?.aborted) {
+                yield cancellationEvent();
+                return;
+              }
+              const storage = reportStorageError(error, "The assistant reply could not be saved in conversation storage.");
+              yield toSafeErrorEvent(storage.message, storage.code);
+              return;
+            }
+            yield {
+              event: "done",
+              data: {
+                ...(cloneEventData(agentLoopEvent.data) ?? {}),
+                _event_type: "done",
+                finish_reason:
+                  typeof agentLoopEvent.data?.finish_reason === "string" && agentLoopEvent.data.finish_reason.length > 0
+                    ? agentLoopEvent.data.finish_reason
+                    : "stop",
+                message_id: result.message_ids[result.message_ids.length - 1]
+              }
+            };
+            return;
           }
         }
 
-        if (!emittedDone) {
-          flushAssistantMessage(assistantContent.length > 0 || pendingMessages.length === 0);
-          await persistPendingMessages();
-          const completionData: Record<string, unknown> = {
-            finish_reason: "stop",
-            ...(lastAssistantMessageId ? { message_id: lastAssistantMessageId } : {})
-          };
-          yield {
-            event: "done",
-            data: { ...completionData, _event_type: "done" }
-          };
-        }
+        yield await failTurn(toSafeErrorEvent("The model stream ended before completion."));
       } catch (error) {
-        flushAssistantMessage();
-        await persistPendingMessages();
+        if (request.signal?.aborted) {
+          yield cancellationEvent();
+          return;
+        }
+        if (error instanceof AuditUnavailableError) throw error;
         emitAuditLog({
           category: "gateway",
           action: "stream_failure",
           outcome: "failure",
           correlation_id: correlationId,
-          actor_id: actorHeaders["X-Actor-ID"],
+          actor_id: actorId,
           diagnostics: toErrorDiagnostics(error)
         });
-        yield toSafeErrorEvent("Model provider failed to complete the stream.");
+        const failure = agentLoopResponded
+          ? toSafeErrorEvent("The Agent Loop stopped before completing the reply.")
+          : toSafeErrorEvent("The Agent Loop is unavailable.", "agent_loop_unavailable");
+        yield await failTurn(failure);
       }
     })();
 
@@ -623,6 +737,7 @@ export function createGatewayRoutes(config: GatewayRoutesConfig): GatewayRoutes 
       status: 200,
       headers: {
         ...STREAM_HEADERS,
+        ...disclosureHeaders,
         "X-Conversation-ID": conversationId
       },
       stream

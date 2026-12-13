@@ -8,14 +8,21 @@ This template uses the [PAA v1.1 contracts](https://github.com/Personal-AI-Archi
 The source commit and file hashes are recorded in [`paa.lock.json`](paa.lock.json).
 The live check below verifies a bounded Gateway journey.
 
-Four components:
+Your Memory stores owner data and history. Auth authenticates identities and
+decides access. Gateway exposes the client API and manages the conversation.
+Agent Loop forwards the turn to the selected model and returns tool results to
+it. Clients use the Gateway API. Model adapters implement the Model API. The
+Gateway–Agent Loop handoff is an internal contract.
 
-- `memory`
-- `agent loop` (`src/agent-loop`)
-- `gateway`
-- `auth`
+| Boundary | PAA v1.1 definition | Machine-readable contract | Template checks |
+| --- | --- | --- | --- |
+| Your Memory | [Memory specification](https://github.com/Personal-AI-Architecture/the-architecture/blob/v1.1/architecture/memory-spec.md) | [Tool definitions](contracts/schemas/tool-definition.json), [canonical messages](contracts/schemas/message.json) | [Revision and export tests](test/unit/memory.test.js) |
+| Auth | [Auth specification](https://github.com/Personal-AI-Architecture/the-architecture/blob/v1.1/architecture/auth-spec.md) | [Identity](contracts/schemas/identity.json), [authorization request](contracts/schemas/authorization-request.json), [authorization result](contracts/schemas/authorization-result.json), [approval decision](contracts/schemas/approval-decision.json) | [Auth tests](test/unit/auth.test.js), [owner safety tests](test/integration/owner-safety.test.js) |
+| Gateway API | [Gateway specification](https://github.com/Personal-AI-Architecture/the-architecture/blob/v1.1/architecture/gateway-spec.md) | [Gateway OpenAPI](contracts/openapi/gateway-api.yaml) | [Contract checks](scripts/check-contracts.ts), [Gateway integration tests](test/integration) |
+| Gateway–Agent Loop | [Internal handoff](https://github.com/Personal-AI-Architecture/the-architecture/blob/v1.1/architecture/gateway-agent-loop-contract.md), [Agent Loop specification](https://github.com/Personal-AI-Architecture/the-architecture/blob/v1.1/architecture/agent-loop-spec.md) | [Handoff OpenAPI](contracts/openapi/gateway-agent-loop.yaml), [Auth context](contracts/schemas/auth-context.json) | [Agent Loop tests](test/unit/agent-loop.test.js), [boundary checks](scripts/check-imports.ts) |
+| Model API | [Models specification](https://github.com/Personal-AI-Architecture/the-architecture/blob/v1.1/architecture/models-spec.md), [adapter specification](https://github.com/Personal-AI-Architecture/the-architecture/blob/v1.1/architecture/adapter-spec.md) | [Model OpenAPI](contracts/openapi/model-api.yaml), [runtime config](contracts/schemas/configuration.json) | [Adapter tests](test/unit/adapters.test.js), [swap checks](scripts/check-lockin.ts) |
 
-This template enforces the pinned PAA contracts, import boundaries, and lock-in checks. Adapter format is configured at startup; the selected model and provider profile are read from Memory on every message. The HTTP starter loads configured external MCP tool sources through its tool-source adapter. List source IDs in `tool_sources`, then set `PAA_MCP_SOURCES_JSON` to an array of `{ "id": "source-id", "url": "http://127.0.0.1:PORT/mcp" }` entries. The starter refreshes tool descriptions on every message, binds their source identity to the configured ID, and exposes model-facing names as `source-id__tool-name` to avoid collisions. The included adapter targets the MCP `2025-03-26` Streamable HTTP lifecycle; other MCP transports and the newer sessionless lifecycle require a separate adapter. See [docs/paa-compatibility.md](docs/paa-compatibility.md) for the pin and compatibility policy, the [PAA architecture overview](https://github.com/Personal-AI-Architecture/the-architecture/blob/main/architecture/overview.md) for component names, and the [decision glossary](https://github.com/Personal-AI-Architecture/the-architecture/blob/main/maintainers/decision-glossary.md) for decision IDs.
+This template enforces the pinned PAA contracts, import boundaries, and lock-in checks. Adapter format is configured at startup. The selected model and provider profile are read from Memory on every message. The HTTP starter discovers tools from owner-configured sources and isolates installed MCP tools by default. See the [compatibility policy](docs/paa-compatibility.md), [PAA architecture overview](https://github.com/Personal-AI-Architecture/the-architecture/blob/v1.1/architecture/overview.md), and [decision glossary](https://github.com/Personal-AI-Architecture/the-architecture/blob/v1.1/maintainers/decision-glossary.md).
 
 The current contract checks cover per-request model and provider selection, provider-profile routing, saved reply provenance, context limits and notices, separate model context data, and overflow before a live tool-result continuation. The HTTP starter authenticates one local owner and resolves approvals through local policy. See the compatibility policy for the starter's conformance scope.
 
@@ -81,7 +88,9 @@ curl -N -X POST http://127.0.0.1:8000/conversations/messages \
 
 The server accepts `X-API-Key` and Bearer auth, rejects requests over 1 MiB,
 and saves conversations under `RUNTIME_MEMORY_ROOT` (default
-`.runtime-memory/development`). Auth state lives beside that root by default;
+`~/.paa-typescript-template/.runtime-memory/development` for a fresh checkout). The
+starter continues to use an existing checkout-local Memory directory. Auth
+state lives beside the chosen Memory root by default;
 set `PAA_AUTH_STATE_ROOT` to keep it elsewhere. The token is for local testing.
 
 ### Choose a provider configuration
@@ -142,6 +151,290 @@ checks. `paa-live-target.js` starts this template and adds four Memory/restart
 checks. `paa-provider-target.js` starts a separate server and controlled
 provider and adds six selection checks, for 21 total; it does not make a real
 provider call.
+
+### Export owner Memory
+
+Use the local owner token to fetch a JSON export.
+
+```bash
+curl --fail --silent --show-error \
+  -H "X-API-Key: $PAA_DEMO_API_KEY" \
+  http://127.0.0.1:8000/owner/memory/export > owner-memory.json
+```
+
+The response contains stored records in `entries` and `conversations`,
+along with revision records in `history`. Use the revision's `key` as `path`
+and its `id` as `version` in a JSON body sent to
+`POST /owner/memory/restore`. A successful restore creates a new revision.
+
+### Move and protect owner data
+
+The owner Memory export includes records, conversation parts, revision history,
+and a portable Auth snapshot. For a stopped instance, import the Memory export
+into a new directory and point `RUNTIME_MEMORY_ROOT` at that directory when you
+start the Gateway.
+
+```bash
+node scripts/import-memory.js owner-memory.json ./imported-memory
+```
+
+The importer reports and retains unsupported records and Auth data in
+`unapplied-import.json`. To activate a signed grant, follow the owner review
+and agent verification steps below. A separately imported credential vault
+requires the owner's original passphrase.
+
+Use authenticated `GET /owner/memory/import-gaps` to review preserved unsupported
+records and saved preferences for models, tools, and skills unavailable on this
+installation.
+
+Use authenticated `POST /owner/memory/purge` with
+`{"path":"notes/example","confirm":true}` to remove a record and its revisions.
+The starter has no managed backups. Copies the owner already exported are
+independent of the running Memory directory. Ordinary revision restore is
+available until the selected record is purged.
+
+Authenticated `GET /owner/auth/export` includes portable audit records. The
+Gateway cancels active turns for an actor revoked through
+`POST /owner/auth/revoke` with `{"actor_id":"local-owner","confirm":true}`.
+
+### Enable owner skills and tool approvals
+
+Store reusable instructions as text or an object with an `instructions` field
+under a Memory key such as `skills/day-plan`. Set `enabled_skills` to the exact
+keys in `PUT /owner/preferences` alongside the active model and provider. The
+built-in `skill_load` tool loads an enabled skill into the current turn with
+its Memory path. Add `skill_load` to `always_send_tools` if you maintain a
+custom list of tools shown to the model.
+
+Set a tool's rule with authenticated `PUT /owner/auth/tool-approvals`, using
+its qualified name and a decision of `allow`, `deny`, or `prompt`. A `prompt`
+rule emits an `approval-request` before execution. The owner uses
+`POST /approvals/{request_id}/decision` with `{"decision":"approved"}`,
+`denied`, or `cancelled`. Replaying the same decision returns the stored
+outcome. Approvals expire after two minutes by default.
+To recover a revoked or lost owner login, stop the Gateway, set
+`PAA_DEMO_API_KEY` to a freshly generated token, run
+`node scripts/reset-owner-login.js`, then start with that replacement token.
+Login recovery preserves the independently protected credential vault.
+
+### Discover and run installed tools
+
+List source IDs in `tool_sources` and set `PAA_MCP_SOURCES_JSON` to their
+deployment configuration. For an installed MCP server with a stdio entry
+point, use a locally installed Docker image.
+
+```json
+[
+  { "id": "files", "image": "example-files-tool:1", "scope_directory": "/absolute/path/to/tool-data" },
+  { "id": "lookup", "url": "https://tools.example/mcp", "trust": "trusted" }
+]
+```
+
+The Docker path uses a fresh, unprivileged container for discovery and each
+call, with a read-only root, disabled networking, and resource limits. The
+optional scope is mounted read-only at `/workspace`. The container receives
+tool inputs over stdio. It gets no host environment or owner Memory/Auth
+mounts. Omit the scope to start without host files. Set `"trust":
+"owner-installed"` to label an image you installed. An external HTTP MCP
+service runs under its own administrator and requires the explicit
+`"trust": "trusted"` configuration. Both paths use MCP `2025-03-26`.
+
+Authenticated `GET /owner/tools` lists each tool's configured source,
+availability, trust and isolation posture. Use `PUT /owner/preferences` with
+`model`, `active_provider_profile` and an optional `always_send_tools` array
+to choose which tool definitions ship with every prompt. Use the
+`source-id__tool-name` alias shown in the catalog. Other tools are available
+through the built-in `tool_discover` search and definition loader.
+
+### Inspect where the model runs
+
+Authenticated `GET /owner/model-disclosure` shows the selected model and
+provider, the endpoint origin, whether processing is local or remote, and the
+data the model sees. The starter prints this disclosure at boot and flushes
+the corresponding `X-PAA-Model-Destination`, `X-PAA-Model-Location` and
+`X-PAA-Model-Disclosure` response headers before dispatching a turn. A
+loopback profile is treated as a directly hosted local model by default.
+If it proxies to an off-device model, set `"processing_location": "remote"`
+in that provider profile.
+
+### Recover interrupted Memory operations
+
+Processes sharing a Memory root coordinate reads, writes, exports and purges.
+An edit whose revision changed during approval returns a conflict, and a
+purge invalidates pending changes prepared before it. If an unexpected
+process exit leaves a lock, stop the processes using that root and run
+`node scripts/recover-memory.js <memory-root> --confirm-stopped` to finish
+journaled changes before restarting.
+
+### Use protected credentials and network connections
+
+The Gateway binds to loopback by default. A non-loopback bind requires
+`PAA_TLS_CERT_FILE` and `PAA_TLS_KEY_FILE`. Use HTTPS for remote provider
+and MCP endpoints. Local loopback providers and tool servers can use HTTP.
+
+To store a protected provider credential, supply the passphrase in
+`PAA_VAULT_PASSPHRASE` and the secret in `PAA_VAULT_SECRET` for the set
+command. Use the provider profile ID as the service and the exact completion
+URL as the destination.
+
+```bash
+node scripts/credential-vault.js set provider-example example https://provider.example/v1/chat/completions model.chat
+```
+
+Set `credential_id` to `provider-example` in the `example` provider profile
+and supply the vault passphrase to the Gateway at launch. For an MCP source
+use its configured source ID, its exact endpoint URL, and purpose `tool.mcp`.
+`node scripts/credential-vault.js export` returns encrypted data.
+`node scripts/credential-vault.js import <file>` imports it into a fresh Auth
+directory after the owner unlocks it.
+
+Set `PAA_VAULT_ISSUER_DESTINATIONS` to a JSON array of exact completion URLs
+when an issuer restricts a credential to specific destinations. To change a
+credential's bound endpoint, stop the Gateway and run `node
+scripts/credential-vault.js rebind <id> <destination> --confirm` with the vault
+passphrase. Then update the provider profile and restart the Gateway. An
+issuer-excluded endpoint requires a different credential.
+
+### Move Memory through the Python template
+
+Use the TypeScript transfer adapter with the Python template's documented
+Memory root.
+
+```bash
+node scripts/transfer-python-memory.js export owner-memory.json ./python-memory
+```
+
+Start Python with `RUNTIME_MEMORY_ROOT` set to that directory and a provider
+that supports the imported model preferences. The adapter projects supported
+conversations and preferences. It lists skipped conversations and keeps the
+original records, revision history, Auth state and encrypted credentials in
+`continuity.json`. Python does not apply the contents of that file.
+
+After the owner downloads the Python Memory export, import it along with the
+continuity file into a fresh TypeScript Memory root.
+
+```bash
+node scripts/transfer-python-memory.js import python-export.json ./returned-memory ./python-memory/continuity.json
+```
+
+The import reports unsupported records. It retains the originals and adds a
+revision for each imported change from Python.
+
+### Share a Memory revision with an external agent
+
+The owner may grant read access to one exact revision of one Memory record.
+The grant binds the agent's Ed25519 public key and the original record revision.
+It carries no login token. The agent keeps its own private key.
+
+| Step | Request |
+| --- | --- |
+| Issue on the source | Owner sends `POST /owner/auth/grants/issue` with `path`, `identity`, and `confirm: true`. The identity has `id`, `display_name`, `type: "external_agent"`, and `public_key` encoded as base64url DER SPKI. |
+| Verify after import | Owner sends `POST /owner/auth/grants/prepare` with the signed `envelope`, the source `issuer_fingerprint` obtained through an independently trusted channel, and `confirm: true`. The envelope and fingerprint are available in the source Auth export. The response contains an activation challenge for a verified grant. |
+| Activate | The agent signs the challenge. The owner submits the `challenge_id` and `signature` to `POST /owner/auth/grants/activate` with `confirm: true`. |
+| Read | The agent sends the activated `grant_id` and exact `path` to `POST /shared/memory/challenge`, signs the new challenge, and sends the `challenge_id`, `path`, and `signature` to `POST /shared/memory/read`. |
+| Remove | The owner sends `POST /owner/auth/grants/remove-identity` with the `grant_id` and `confirm: true`. This removes all grants for that public key in the local instance. |
+
+To sign either kind of challenge, save the challenge response to a JSON file.
+Run the helper from the agent's machine, with the agent's private key file.
+
+```bash
+node scripts/sign-grant-challenge.js challenge.json agent-private-key.pem
+```
+
+Challenges bind the instance, grant, operation and revision. Each challenge can
+be used once. Unsupported grants are kept with a reason and confer no access.
+
+### Update, roll back, or remove a checkout
+
+Keep the previous checkout available while trying an update. Stop Gateway and
+start the candidate from a separate checkout using the same
+`RUNTIME_MEMORY_ROOT` and `PAA_AUTH_STATE_ROOT`. If the candidate fails to
+start or resume an existing conversation, stop it and restart the previous
+checkout with those same paths.
+
+Fresh checkouts keep owner data outside the software directory. To retire an
+older checkout that still holds its Memory or Auth state, move those directories
+to owner-controlled storage while Gateway is stopped. Set the two root variables
+to the moved paths and verify sign-in and conversation access before removing
+the old checkout.
+
+The retained Memory records are JSON under `records/` and revision history
+is JSON Lines in `history/changes.jsonl`. The owner Auth root keeps its rules
+in `auth/state.json`, its portable audit stream in `auth/audit.jsonl`, and its
+protected vault in `auth/vault.json`. The vault's version 1 JSON envelope stores base64 `salt`,
+`nonce`, `tag` and `ciphertext` fields. A reader can derive the 32-byte key
+from the owner's passphrase and salt using scrypt with N=16384, r=8 and p=1,
+then authenticate and decrypt with AES-256-GCM and UTF-8 associated data
+`PAA credential vault v1`. The plaintext is a JSON array of credentials and
+their service, destination and purpose bindings. Use the documented vault
+export and import commands to restore an encrypted vault into a new checkout.
+
+### Install, update, or remove product content
+
+A product can ship a JSON manifest of starter Memory records. Set an optional
+entry point to tell the Agent Loop where the model should read its instructions
+using Memory tools. An owner can select a different record with
+`PAA_MEMORY_ENTRY_POINT`. Configure product tools through tool sources and
+connect a branded client through the Gateway API.
+
+```json
+{
+  "schema_version": 1,
+  "product_id": "writing-workspace",
+  "entry_point": "instructions/writing.md",
+  "records": {
+    "instructions/writing.md": "Help the owner draft and revise their writing.",
+    "starter/interview.md": "Ask about the audience and the intended outcome."
+  }
+}
+```
+
+With the Gateway stopped, apply the manifest to the same `RUNTIME_MEMORY_ROOT`
+used by the starter. To ship an initial model choice, include the `preferences`
+record with `model` and `active_provider_profile` before first start.
+
+```bash
+node scripts/product-defaults.js apply path/to/product.json
+```
+
+Applying an updated manifest changes only records that still match the
+installed product revision. The command reports owner overrides it kept and
+records them in Memory at `product-defaults`. Owner edits and deletions remain
+in effect. Keep the previous manifest with its software checkout and reapply
+it to roll back product defaults. The product command is an offline action
+taken by the owner. Startup reads the configured entry point without applying
+an update.
+
+If an install or removal is interrupted, follow the offline Memory recovery
+procedure for a leftover lock. Apply the manifest again or remove the product
+defaults before restarting Gateway. Recovery tracks the revisions created by
+the product so owner edits made before retry stay intact.
+
+To return to the generic template, stop Gateway and run
+`node scripts/product-defaults.js remove`. This removes unchanged installed
+records from current Memory and keeps owner-created and owner-edited records
+and revision history. Remove the product's tool source and configuration
+settings and disconnect its branded client. Start the same template against
+the same Memory root to resume conversations.
+
+## Verify a release download
+
+Download `template-source.tar.gz` and `SHA256SUMS` from the same release and
+keep them in the same directory. Check the archive before extracting it.
+
+```bash
+shasum -a 256 -c SHA256SUMS
+```
+
+On Windows, run `Get-FileHash .\template-source.tar.gz -Algorithm SHA256` in
+PowerShell and compare the hash with the one in `SHA256SUMS`.
+
+For maintainers, create and push the release tag and create a draft release for
+it. Run the **Attach template archive and checksum** workflow with that tag,
+then publish the draft once both files are attached.
+
+The checksum verifies download integrity. Independent publisher identity
+verification is deferred for this template.
 
 ## Offline mock demos and repository checks
 

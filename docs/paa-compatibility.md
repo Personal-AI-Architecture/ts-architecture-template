@@ -34,16 +34,58 @@ cross-component payload must remain valid against the pinned PAA contracts.
   tool calls at the JavaScript compatibility boundary, but normalizes them to
   PAA `{name, description, parameters}` and `{id, name, arguments}` objects
   before the Agent Loop, tool executor, or PAA-facing stream sees them.
+- `EXT-005` — Conversation history exposes the Gateway's pending and failed
+  turn outcomes on the original user message in `extensions["paa.turn"]`.
+  Clients can display the status and the safe error code and message when
+  present. Clients that do not recognize the extension still receive the
+  saved messages. If PAA defines a turn outcome field, the template will
+  retain the extension as a compatibility alias through one template
+  release before removing the alias.
 
 Extensions must not change the pinned PAA contract files. Any new extension
 requires a new entry here, a compatibility test, and an explicit removal or
 versioning policy.
 
+## Replace a component or an adapter
+
+The HTTP starter accepts local module paths for independently replacing a component.
+
+| Deployment setting | Module factory |
+| --- | --- |
+| `PAA_GATEWAY_MODULE` | `createGatewayRoutes` |
+| `PAA_AGENT_LOOP_MODULE` | `createAgentLoopChatHandler` |
+| `PAA_AUTH_MODULE` | `createAuthProvider` |
+| `PAA_MEMORY_MODULE` | `createMemoryTools` |
+| `PAA_MODEL_ADAPTER_MODULE` | `createModelAdapter` |
+
+Each component factory receives the same dependencies as the built-in factory.
+A replacement model adapter receives `runtime`, `provider_profiles` and the
+optional `resolve_credential`. The Agent Loop supplies canonical message parts,
+tool definitions, the active model/profile and the stream request. The adapter
+translates its own wire protocol and emits typed model events. Keep the same
+Memory/Auth roots when replacing a component. Use the same state format or an
+owner-authorized migration for a replacement storage implementation.
+
+`PAA_TOOL_SOURCES_JSON` accepts the same MCP declarations as
+`PAA_MCP_SOURCES_JSON`. It can also declare an owner-trusted source using `id`,
+`source_kind`, `adapter_module` and `trust: "trusted"`. The module exports
+`createToolSource`, receives the owner configuration and optional credential
+resolver, and supplies `discover` and `call`. The starter uses the configured
+source identity, and Auth still approves each operation. The listed local
+modules run with the starter's permissions. For third-party execution with
+restricted filesystem and network access, use the container-backed MCP source.
+
 ## v1.1 starter behavior
 
+- The Gateway shows observed partial text and tool activity in history when a
+  reply fails, and omits unfinished turns from the next model request. A
+  storage failure produces an error before or during the stream so the
+  client can tell when a message or reply could not be saved. A legacy
+  assistant message with missing provenance displays `unknown` for the
+  missing model or provider.
 - The Agent Loop sends derived history summaries as Model API `context_data` and includes them in the context budget. The OpenAI-compatible adapter carries them in a labelled data message with fixed guidance about its trust level. Software still makes authorization decisions.
-- The HTTP starter authenticates the configured local owner's credential. Other stored actor records remain available for export. The starter does not provision external identities or activate imported grants.
-- The starter resolves tool approvals through local policy. The public `POST /approvals/{request_id}/decision` operation applies when an implementation offers pending approvals that clients can decide.
+- The HTTP starter authenticates one configured local owner. External agents can use a signed, owner-confirmed grant for an exact Memory revision after proving possession of their key. Imported grant activation also checks the owner-trusted source fingerprint and the matching local revision.
+- The starter resolves immediate tool approvals through local policy. An owner-configured prompt rule uses the PAA pending and terminal stream events and the public `POST /approvals/{request_id}/decision` operation.
 
 ## Verification
 

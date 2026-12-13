@@ -4,6 +4,10 @@ Six prompt files for the **5-step + loop process** for building on the Personal 
 
 > Full walkthrough: PAA mini-course Lesson 3. This README is a workflow reference, not the tutorial.
 
+The [template's architecture and contract map](../README.md) identifies the
+authoritative specifications, pinned schemas and checks. These prompts guide a
+product build. The pinned contracts govern its components and API payloads.
+
 ## Workflows
 
 ### Pre-build alignment (steps 1–3)

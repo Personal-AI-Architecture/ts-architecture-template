@@ -51,8 +51,8 @@ Process for each phase:
    user stories this phase implements (user-facing goal stays in
    sight), and re-read the build-plan's Drift Considerations section
    for the components this phase touches.
-2. Before implementing anything in a component, read its drift-guard
-   at `docs/blueprints/drift/<Component>-drift-guard.md` in the
+2. Before implementing anything in a component, read its review checklist
+   at `conformance/review-checklists/<component>-review.md` in the
    reference repo. Don't introduce any of the prohibited patterns or
    shortcuts listed there. AI agents introduce drift constantly — the
    drift-guards are how you avoid it.
@@ -79,8 +79,8 @@ Process for each phase:
     the build done.
 
 Important behaviors:
-- Don't drift from the architecture. The drift-guards in
-  `docs/blueprints/drift/` are explicit about prohibited patterns —
+- Don't drift from the architecture. Use the review checklists in
+  `conformance/review-checklists/` to check for prohibited patterns such as
   product-specific logic in the Agent Loop, request metadata as hidden
   config, bypassing Auth, inlining provider logic in the loop, etc.
   Read them before each component you touch.
@@ -108,10 +108,10 @@ Don't skip layer 2. AI-generated code has higher logic-error rates than human-wr
 
 The user's job during execute is to watch, intervene when the agent goes off course, and run [`05-test.md`](05-test.md) after each phase.
 
-**Catching drift early:** if the agent starts writing JavaScript instead of TypeScript, invents a new component instead of using an existing one, or violates a pattern from the drift-guards (product-specific logic in the Agent Loop, request metadata as runtime config, bypassing Auth, inlining provider logic in the loop), intervene fast. The earlier you catch it, the less rework. The drift-guards in `docs/blueprints/drift/` are the canonical list of what to watch for.
+**Catching drift early:** if the agent changes a boundary without checking its contract or introduces a pattern covered by the review checklist (product-specific logic in the Agent Loop, request metadata as runtime config, bypassing Auth, inlining provider logic in the loop), intervene fast. The earlier you catch it, the less rework. Use the pinned review checklists and component specifications to verify the boundary.
 
 **When the agent gets something wrong** (this is normal — real software is never built right on the first try):
-1. Show the error in the conversation. Don't hide it; don't quietly correct and move on. *"You're using the wrong contract here — it should be `MemoryWriteRequest` from `contracts/memory.ts`, not the inline shape you wrote."*
+1. Show the error in the conversation. Don't hide it; don't quietly correct and move on. *"This route does not match the request shape in `contracts/openapi/gateway-api.yaml`. Check the pinned schema and fix the Gateway handler."*
 2. Let the agent fix it. Don't fix it yourself. The point of this process is the agent does the work — including fixing its own mistakes.
 
 If the same error keeps happening, that's a signal the spec or build plan was unclear. Note it for [`06-loop.md`](06-loop.md).

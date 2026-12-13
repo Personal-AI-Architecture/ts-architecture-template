@@ -1,17 +1,8 @@
-declare const require: (id: string) => any;
+import { constants, promises as fs, renameSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { join } from "node:path";
 
-const fs = require("fs").promises as {
-  appendFile(path: string, data: string, encoding?: string): Promise<void>;
-  mkdir(path: string, options?: { recursive?: boolean }): Promise<void>;
-  readFile(path: string, encoding?: string): Promise<string>;
-  stat(path: string): Promise<{ isFile(): boolean }>;
-  writeFile(path: string, data: string, encoding?: string): Promise<void>;
-};
-const path = require("path") as {
-  join(...parts: string[]): string;
-};
-
-export type MemoryChangeOperation = "write" | "edit" | "delete";
+export type MemoryChangeOperation = "write" | "edit" | "delete" | "restore";
 
 export interface MemoryHistoryMetadata {
   schema_version: number;
@@ -25,6 +16,7 @@ export interface MemoryHistoryRecord {
   key: string;
   previous_state: unknown;
   next_state: unknown;
+  restored_from?: string;
 }
 
 export interface MemoryHistoryHandle {
@@ -41,6 +33,9 @@ export interface MemoryHistoryQuery {
 const HISTORY_DIRECTORY = "history";
 const HISTORY_METADATA_FILE = "meta.json";
 const HISTORY_LOG_FILE = "changes.jsonl";
+const PENDING_PURGE_FILE = "pending-purge.json";
+const PURGE_GENERATION_FILE = "purge-generation";
+const PENDING_CHANGE_FILE = "pending-change.json";
 const HISTORY_SCHEMA_VERSION = 1;
 
 function nowIso(): string {
@@ -48,28 +43,33 @@ function nowIso(): string {
 }
 
 function makeRecordId(): string {
-  const random = Math.random().toString(16).slice(2, 10);
-  return `chg_${Date.now()}_${random}`;
+  return `chg_${randomUUID()}`;
 }
 
-function safeParseJsonLine(line: string): MemoryHistoryRecord | null {
-  try {
-    const parsed = JSON.parse(line) as MemoryHistoryRecord;
-    if (!parsed || typeof parsed !== "object") {
-      return null;
+function parseHistory(raw: string): MemoryHistoryRecord[] {
+  return raw.split(/\r?\n/).filter((line) => line.trim()).map((line) => {
+    const record = JSON.parse(line) as MemoryHistoryRecord;
+    if (!record || typeof record.id !== "string" || typeof record.key !== "string" ||
+        typeof record.timestamp !== "string" || !["write", "edit", "delete", "restore"].includes(record.operation)) {
+      throw new Error("Invalid Memory history record.");
     }
-    if (typeof parsed.id !== "string" || typeof parsed.operation !== "string") {
-      return null;
-    }
-    return parsed;
-  } catch {
-    return null;
+    return record;
+  });
+}
+
+async function verifyHistoryContents(metadataPath: string, logPath: string): Promise<void> {
+  const metadata = JSON.parse(await fs.readFile(metadataPath, "utf8")) as MemoryHistoryMetadata;
+  if (!metadata || metadata.schema_version !== HISTORY_SCHEMA_VERSION ||
+      typeof metadata.initialized_at !== "string") {
+    throw new Error("Invalid Memory history metadata.");
   }
+  parseHistory(await fs.readFile(logPath, "utf8"));
 }
 
 async function ensureWritableFile(filePath: string): Promise<void> {
   try {
-    await fs.appendFile(filePath, "", "utf8");
+    const file = await fs.open(filePath, constants.O_WRONLY);
+    await file.close();
   } catch (error) {
     const reason = error instanceof Error ? error.message : String(error);
     throw new Error(`History file is not writable (${filePath}): ${reason}`);
@@ -88,38 +88,46 @@ async function ensureExistingFile(filePath: string): Promise<void> {
   }
 }
 
-async function createMetadataFileIfMissing(filePath: string): Promise<void> {
+async function historyFileExists(filePath: string): Promise<boolean> {
   try {
-    await ensureExistingFile(filePath);
-  } catch {
-    const metadata: MemoryHistoryMetadata = {
-      schema_version: HISTORY_SCHEMA_VERSION,
-      initialized_at: nowIso()
-    };
-    await fs.writeFile(filePath, `${JSON.stringify(metadata, null, 2)}\n`, "utf8");
-  }
-}
-
-async function createLogFileIfMissing(filePath: string): Promise<void> {
-  try {
-    await ensureExistingFile(filePath);
-  } catch {
-    await fs.writeFile(filePath, "", "utf8");
+    if (!(await fs.stat(filePath)).isFile()) throw new Error(`Expected file at ${filePath}`);
+    return true;
+  } catch (error) {
+    if ((error as { code?: string }).code === "ENOENT") return false;
+    throw error;
   }
 }
 
 export async function initializeMemoryHistory(memoryRoot: string): Promise<MemoryHistoryHandle> {
-  const directory = path.join(memoryRoot, HISTORY_DIRECTORY);
-  const metadataPath = path.join(directory, HISTORY_METADATA_FILE);
-  const logPath = path.join(directory, HISTORY_LOG_FILE);
+  const directory = join(memoryRoot, HISTORY_DIRECTORY);
+  const metadataPath = join(directory, HISTORY_METADATA_FILE);
+  const logPath = join(directory, HISTORY_LOG_FILE);
 
   try {
-    await fs.mkdir(directory, { recursive: true });
-    await createMetadataFileIfMissing(metadataPath);
-    await createLogFileIfMissing(logPath);
-    await ensureExistingFile(metadataPath);
-    await ensureExistingFile(logPath);
+    const [hasMetadata, hasLog] = await Promise.all([
+      historyFileExists(metadataPath), historyFileExists(logPath)
+    ]);
+    if (hasMetadata !== hasLog) throw new Error("Memory history is incomplete.");
+    if (!hasMetadata) {
+      const metadata: MemoryHistoryMetadata = {
+        schema_version: HISTORY_SCHEMA_VERSION,
+        initialized_at: nowIso()
+      };
+      const staging = await fs.mkdtemp(join(memoryRoot, ".history-start-"));
+      try {
+        const options = { encoding: "utf8", flag: "wx", mode: 0o600 } as const;
+        await fs.writeFile(join(staging, HISTORY_LOG_FILE), "", options);
+        await fs.writeFile(join(staging, HISTORY_METADATA_FILE), `${JSON.stringify(metadata, null, 2)}\n`, options);
+        try { await fs.rmdir(directory); } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+        }
+        await fs.rename(staging, directory);
+      } finally {
+        await fs.rm(staging, { recursive: true, force: true });
+      }
+    }
     await ensureWritableFile(logPath);
+    await verifyHistoryContents(metadataPath, logPath);
   } catch (error) {
     const reason = error instanceof Error ? error.message : String(error);
     throw new Error(`Unable to establish memory version history: ${reason}`);
@@ -138,23 +146,52 @@ export async function assertMemoryHistoryReady(handle: MemoryHistoryHandle): Pro
   await ensureWritableFile(handle.log_path);
 }
 
-export async function appendMemoryHistoryRecord(
-  handle: MemoryHistoryHandle,
+export function newMemoryHistoryRecord(
   input: Omit<MemoryHistoryRecord, "id" | "timestamp">
-): Promise<MemoryHistoryRecord> {
-  await assertMemoryHistoryReady(handle);
+): MemoryHistoryRecord {
+  return { id: makeRecordId(), timestamp: nowIso(), ...input };
+}
 
-  const record: MemoryHistoryRecord = {
-    id: makeRecordId(),
-    timestamp: nowIso(),
-    operation: input.operation,
-    key: input.key,
-    previous_state: input.previous_state,
-    next_state: input.next_state
-  };
+export async function commitMemoryHistoryRecord(
+  handle: MemoryHistoryHandle, record: MemoryHistoryRecord
+): Promise<void> {
+  const records = await readMemoryHistory(handle);
+  if (records.some((entry) => entry.id === record.id)) return;
+  await replaceMemoryFile(handle.log_path, [...records, record].map((entry) => JSON.stringify(entry)).join("\n") + "\n");
+}
 
-  await fs.appendFile(handle.log_path, `${JSON.stringify(record)}\n`, "utf8");
-  return record;
+export async function readPurgeGeneration(handle: MemoryHistoryHandle): Promise<string | null> {
+  return readOptionalFile(join(handle.directory, PURGE_GENERATION_FILE));
+}
+
+async function readOptionalFile(file: string): Promise<string | null> {
+  try {
+    return await fs.readFile(file, "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw error;
+  }
+}
+
+export async function readPendingChange(handle: MemoryHistoryHandle): Promise<unknown> {
+  const raw = await readOptionalFile(join(handle.directory, PENDING_CHANGE_FILE));
+  return raw === null ? undefined : JSON.parse(raw);
+}
+
+export async function startMemoryChange(handle: MemoryHistoryHandle, change: unknown, signal?: AbortSignal): Promise<void> {
+  await verifyHistoryContents(handle.metadata_path, handle.log_path);
+  await replaceMemoryFile(join(handle.directory, PENDING_CHANGE_FILE), JSON.stringify(change), signal);
+}
+
+export async function finishMemoryChange(handle: MemoryHistoryHandle): Promise<void> {
+  await fs.rm(join(handle.directory, PENDING_CHANGE_FILE));
+}
+
+export async function assertNoPendingMemoryOperation(handle: MemoryHistoryHandle): Promise<void> {
+  if (await readPendingPurge(handle)) throw new Error("Memory is recovering a pending purge.");
+  if (await readPendingChange(handle) !== undefined) {
+    throw new Error("Memory has a pending change. Restart the runtime to complete recovery.");
+  }
 }
 
 export async function readMemoryHistory(
@@ -163,19 +200,67 @@ export async function readMemoryHistory(
 ): Promise<MemoryHistoryRecord[]> {
   await assertMemoryHistoryReady(handle);
   const raw = await fs.readFile(handle.log_path, "utf8");
-  const lines = raw.split(/\r?\n/).filter((line) => line.trim().length > 0);
-  const records: MemoryHistoryRecord[] = [];
-
-  for (const line of lines) {
-    const parsed = safeParseJsonLine(line);
-    if (parsed) {
-      records.push(parsed);
-    }
-  }
+  const records = parseHistory(raw);
 
   const filtered = query.key ? records.filter((record) => record.key === query.key) : records;
   if (typeof query.limit === "number" && query.limit >= 0) {
-    return filtered.slice(-query.limit);
+    return query.limit === 0 ? [] : filtered.slice(-query.limit);
   }
   return filtered;
+}
+
+export async function readPendingPurge(handle: MemoryHistoryHandle): Promise<string | null> {
+  let raw: string;
+  try {
+    raw = await fs.readFile(join(handle.directory, PENDING_PURGE_FILE), "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw error;
+  }
+  const record = JSON.parse(raw);
+  if (typeof record?.key !== "string" || !record.key.trim()) {
+    throw new Error("Invalid pending Memory purge.");
+  }
+  return record.key;
+}
+
+export async function replaceMemoryFile(file: string, contents: string, signal?: AbortSignal): Promise<void> {
+  const temporary = `${file}.${randomUUID()}.tmp`;
+  try {
+    signal?.throwIfAborted();
+    const handle = await fs.open(temporary, "wx", 0o600);
+    try {
+      await handle.writeFile(contents, "utf8");
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
+    signal?.throwIfAborted();
+    renameSync(temporary, file);
+  } finally {
+    await fs.rm(temporary, { force: true });
+  }
+}
+
+export async function startMemoryPurge(handle: MemoryHistoryHandle, key: string): Promise<void> {
+  await assertMemoryHistoryReady(handle);
+  await verifyHistoryContents(handle.metadata_path, handle.log_path);
+  await replaceMemoryFile(join(handle.directory, PENDING_PURGE_FILE), JSON.stringify({ key }));
+}
+
+export async function finishMemoryPurge(handle: MemoryHistoryHandle, key: string): Promise<void> {
+  const records = await readMemoryHistory(handle);
+  const remaining = records.filter((record) => record.key !== key);
+  if (remaining.length !== records.length) {
+    const log = remaining.map((record) => `${JSON.stringify(record)}\n`).join("");
+    await replaceMemoryFile(handle.log_path, log);
+  }
+  for (const name of await fs.readdir(handle.directory)) {
+    if ([HISTORY_LOG_FILE, PENDING_CHANGE_FILE, PENDING_PURGE_FILE, PURGE_GENERATION_FILE].some(
+        (file) => name.startsWith(`${file}.`)) && name.endsWith(".tmp")) {
+      await fs.rm(join(handle.directory, name), { force: true });
+    }
+  }
+  await replaceMemoryFile(join(handle.directory, PURGE_GENERATION_FILE), randomUUID());
+  await fs.rm(join(handle.directory, PENDING_PURGE_FILE));
 }

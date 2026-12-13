@@ -5,6 +5,7 @@ import {
   type ModelStreamChunk
 } from "../types/contracts";
 import { toSafeClientMessage } from "../types/safety";
+import { CredentialBindingError } from "../types/network";
 
 const ALLOWED_AGENT_LOOP_EVENTS: AgentLoopStreamEventName[] = [
   "text-delta",
@@ -126,6 +127,7 @@ export function classifyProviderErrorCode(error: unknown): AgentLoopStreamErrorC
 }
 
 export function toProviderErrorEvent(error: unknown): AgentLoopStreamEvent {
+  if (error instanceof CredentialBindingError) return createErrorEvent("provider_error", error.message);
   const code = classifyProviderErrorCode(error);
   return createErrorEvent(code, undefined, code === "capability_unsupported" ? toStringValue(asRecord(error)?.capability) : undefined);
 }

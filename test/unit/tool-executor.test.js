@@ -219,3 +219,30 @@ test("tool executor emits approval payload and denies write tools without approv
   assert.equal(typeof result.approval_request?.approval_id, "string");
   assert.equal(result.approval_result?.approved, false);
 });
+
+test("disjoint source restrictions and forged source IDs cannot reach authorization or dispatch", async () => {
+  const tool = { name: "lookup", source: "files", description: "Fixture", parameters: {} };
+  let authorizations = 0;
+  const executor = createToolExecutor({
+    tools: [tool],
+    allowed_tool_sources: ["files"],
+    authorize: async call => {
+      authorizations += 1;
+      assert.equal(call.source_id, "files");
+      return true;
+    },
+    handlers: { lookup: () => "fixture" }
+  });
+  const call = { id: "fixture", name: "lookup", arguments: {} };
+  const metadata = { correlation_id: "catalog-test", actor_permissions: ["*"] };
+  const [disjoint] = await executor.executeMany([call], {
+    metadata: { ...metadata, allowed_tool_sources: ["auth"] }
+  });
+  const [forged] = await executor.executeMany([{ ...call, source_id: "auth" }], { metadata });
+  assert.equal(disjoint.failure_code, "scope_violation");
+  assert.equal(forged.failure_code, "scope_violation");
+  assert.equal(authorizations, 0);
+  const [permitted] = await executor.executeMany([call], { metadata });
+  assert.equal(permitted.ok, true);
+  assert.equal(authorizations, 1);
+});

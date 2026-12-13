@@ -179,8 +179,11 @@ test("audit logging is structured JSON with required core fields", () => {
 
   assert.equal(captured.length >= 1, true);
   const entry = JSON.parse(captured.join("").trim());
-  assert.equal(entry.category, "security");
+  assert.equal(entry.event, "security.conformance");
   assert.equal(entry.action, "conformance");
-  assert.equal(entry.outcome, "success");
-  assert.equal(typeof entry.timestamp, "string");
+  assert.equal(entry.result, "completed");
+  assert.equal(entry.actor_id, "actor-security");
+  assert.equal(entry.correlation_id, "corr-security");
+  assert.ok(entry.id);
+  assert.ok(Number.isFinite(Date.parse(entry.occurred_at)));
 });

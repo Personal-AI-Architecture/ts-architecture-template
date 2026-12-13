@@ -30,6 +30,9 @@ pnpm-debug.log*
 .env.test.local
 .env.production.local
 
+# Legacy checkout-local owner state
+.runtime-memory/
+
 # TypeScript
 *.tsbuildinfo
 

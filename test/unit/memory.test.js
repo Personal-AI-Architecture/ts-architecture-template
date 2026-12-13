@@ -29,6 +29,8 @@ after(() => {
 });
 
 const { createMemoryTools } = require("../../src/memory/tools.ts");
+const { importMemoryData } = require("../../src/memory/portable-memory.ts");
+const { fromPythonTemplate, toPythonTemplate } = require("../../src/memory/python-template.ts");
 
 async function withTempMemoryRoot(run) {
   const memoryRoot = await fsp.mkdtemp(path.join(os.tmpdir(), "memory-tools-test-"));
@@ -107,5 +109,221 @@ test("memory tools enforce approval on non-conversation writes by default", asyn
   await withTempMemoryRoot(async (memoryRoot) => {
     const tools = await createMemoryTools({ memory_root: memoryRoot });
     await assert.rejects(() => tools.write("profile", { name: "Ada" }), /requires approval/i);
+  });
+});
+
+test("restore is approved, survives restart, and records a new revision", async () => {
+  await withTempMemoryRoot(async (memoryRoot) => {
+    const config = { memory_root: memoryRoot, approvals: { mode: "disabled" } };
+    const tools = await createMemoryTools(config);
+    const key = "notes/plan";
+    await tools.write(key, { message: "original" });
+    const [initial] = await tools.history({ key });
+    await tools.edit(key, { message: "revised" });
+    await tools.delete(key);
+
+    const reopened = await createMemoryTools(config);
+    const restricted = await createMemoryTools({ memory_root: memoryRoot });
+    await assert.rejects(restricted.restore(key, initial.id), /requires approval/i);
+    assert.equal(await reopened.read(key), null);
+    await assert.rejects(reopened.restore("another/key", initial.id), /No saved state/);
+
+    const restored = await reopened.restore(key, initial.id);
+    assert.deepEqual(restored.value, { message: "original" });
+    const afterRestore = await createMemoryTools(config);
+    assert.deepEqual((await afterRestore.read(key)).value, restored.value);
+    const revisions = await afterRestore.history({ key });
+    assert.deepEqual(revisions.map((record) => record.operation), ["write", "edit", "delete", "restore"]);
+    assert.equal(revisions[3].restored_from, initial.id);
+    assert.notEqual(revisions[3].id, initial.id);
+  });
+});
+
+test("overlapping changes report a conflict and failed storage leaves the last saved value", async () => {
+  await withTempMemoryRoot(async (memoryRoot) => {
+    const config = { memory_root: memoryRoot, approvals: { mode: "disabled" } };
+    const first = await createMemoryTools(config);
+    const second = await createMemoryTools(config);
+    const changes = await Promise.allSettled([first.write("notes", "first"), second.write("notes", "second")]);
+    assert.equal(changes[0].status, "fulfilled");
+    assert.equal(changes[1].status, "rejected");
+    assert.match(changes[1].reason.message, /concurrent Memory operation/);
+    assert.equal((await second.history({ key: "notes" })).length, 1);
+
+    const log = path.join(memoryRoot, "history", "changes.jsonl");
+    await fsp.rename(log, log + ".backup");
+    await fsp.mkdir(log);
+    await assert.rejects(second.write("notes", "failed"), /history file/i);
+    assert.equal((await second.read("notes")).value, "first");
+    await fsp.rmdir(log);
+    await fsp.rename(log + ".backup", log);
+    assert.equal((await second.history({ key: "notes" })).length, 1);
+  });
+});
+
+test("startup and history reads report a damaged history log", async () => {
+  await withTempMemoryRoot(async (memoryRoot) => {
+    const tools = await createMemoryTools({ memory_root: memoryRoot });
+    await fsp.appendFile(path.join(memoryRoot, "history", "changes.jsonl"), "{\"partial\":\n");
+    await assert.rejects(tools.history());
+    await assert.rejects(createMemoryTools({ memory_root: memoryRoot }), /Unable to establish memory version history/);
+  });
+});
+
+test("a damaged open history blocks writes and purges before replacing any record", async () => {
+  await withTempMemoryRoot(async root => {
+    const memory = await createMemoryTools({ memory_root: root, approvals: { mode: "disabled" } });
+    const original = await memory.write("original", { text: "owner content" });
+    const historyFile = path.join(root, "history", "changes.jsonl");
+    const originalHistory = await fsp.readFile(historyFile);
+    await fsp.appendFile(historyFile, "invalid journal data\n");
+    await assert.rejects(memory.edit("original", { text: "changed" }), SyntaxError);
+    await assert.rejects(memory.purge("original"), SyntaxError);
+    assert.deepEqual(await memory.read("original"), original);
+    await assert.rejects(fsp.stat(path.join(root, "history", "pending-change.json")), { code: "ENOENT" });
+    await assert.rejects(fsp.stat(path.join(root, "history", "pending-purge.json")), { code: "ENOENT" });
+    await fsp.writeFile(historyFile, originalHistory);
+    assert.equal((await memory.history({ key: "original" })).length, 1);
+  });
+});
+
+test("first-run recovery can establish a history directory after staging was interrupted", async () => {
+  await withTempMemoryRoot(async root => {
+    const orphan = path.join(root, ".history-start-discarded");
+    await fsp.mkdir(orphan);
+    await fsp.writeFile(path.join(orphan, "changes.jsonl"), "");
+    await fsp.mkdir(path.join(root, "history"));
+    const memory = await createMemoryTools({ memory_root: root, approvals: { mode: "disabled" } });
+    await memory.write("first-note", "fixture");
+    assert.equal((await memory.history({ key: "first-note" })).length, 1);
+    const metadata = JSON.parse(await fsp.readFile(path.join(root, "history", "meta.json"), "utf8"));
+    assert.equal(metadata.schema_version, 1);
+  });
+});
+
+test("explicit purge removes a record and its previous states while retaining unrelated Memory", async () => {
+  await withTempMemoryRoot(async (memoryRoot) => {
+    const config = { memory_root: memoryRoot, approvals: { mode: "disabled" } };
+    const tools = await createMemoryTools(config);
+    await tools.write("notes/selected", { text: "purge fixture" });
+    await tools.write("notes/unrelated", { text: "keep fixture" });
+    const [first] = await tools.history({ key: "notes/selected" });
+    await tools.delete("notes/selected");
+    await tools.restore("notes/selected", first.id);
+    const restricted = await createMemoryTools({ memory_root: memoryRoot });
+    await assert.rejects(restricted.purge("notes/selected"), /requires approval/i);
+    assert.equal(await tools.purge("notes/selected"), true);
+
+    const reopened = await createMemoryTools(config);
+    assert.equal(await reopened.read("notes/selected"), null);
+    assert.deepEqual(await reopened.history({ key: "notes/selected" }), []);
+    assert.deepEqual(await reopened.search({ query: "purge fixture" }), []);
+    assert.doesNotMatch(JSON.stringify(await reopened.export()), /purge fixture/);
+    await assert.rejects(reopened.restore("notes/selected", first.id), /No saved state/);
+    assert.deepEqual((await reopened.read("notes/unrelated")).value, { text: "keep fixture" });
+  });
+});
+
+test("startup completes a durable purge intent before serving Memory", async () => {
+  await withTempMemoryRoot(async (memoryRoot) => {
+    const config = { memory_root: memoryRoot, approvals: { mode: "disabled" } };
+    const tools = await createMemoryTools(config);
+    await tools.write("notes/selected", "interrupted purge fixture");
+    const pending = path.join(memoryRoot, "history", "pending-purge.json");
+    await fsp.writeFile(pending, JSON.stringify({ key: "notes/selected" }));
+    await assert.rejects(tools.export(), /pending purge/);
+
+    const reopened = await createMemoryTools(config);
+    assert.equal(await reopened.read("notes/selected"), null);
+    await assert.rejects(fsp.access(pending), { code: "ENOENT" });
+    assert.doesNotMatch(JSON.stringify(await reopened.export()), /interrupted purge fixture/);
+  });
+});
+
+test("portable Memory import keeps history and reports unapplied content and authorization", async () => {
+  await withTempMemoryRoot(async (root) => {
+    const config = { approvals: { mode: "disabled" } };
+    const memory = await createMemoryTools({ memory_root: path.join(root, "source"), ...config });
+    await memory.write("notes/portable", "original fixture");
+    const [revision] = await memory.history({ key: "notes/portable" });
+    await memory.write("notes/portable", "updated fixture");
+    await memory.saveConversation("supported", [{ role: "user", content: [{ type: "text", text: "message fixture" }] }]);
+    await memory.saveConversation("future", [{ role: "user", content: [{ type: "future", value: "unapplied fixture" }] }]);
+    const archive = { ...await memory.export(), auth: { actors: [{ actor_id: "unverified", permissions: ["*"] }] } };
+    const destination = path.join(root, "destination");
+    const gaps = await importMemoryData(archive, destination);
+    assert.deepEqual(gaps.map(gap => gap.path).sort(), ["auth", "conversations/future"]);
+    await assert.rejects(importMemoryData(archive, destination), /new Memory directory/);
+
+    const imported = await createMemoryTools({ memory_root: destination, ...config });
+    assert.equal((await imported.read("notes/portable")).value, "updated fixture");
+    assert.equal((await imported.restore("notes/portable", revision.id)).value, "original fixture");
+    assert.equal((await imported.getConversation("supported")).value.messages[0].content[0].text, "message fixture");
+    assert.equal(await imported.getConversation("future"), null);
+    const reexport = await imported.export();
+    assert.equal(reexport.unapplied_import.fields.auth.actors[0].actor_id, "unverified");
+    assert.equal(reexport.unapplied_import.records[0].value.messages[0].content[0].value, "unapplied fixture");
+    assert.equal(await imported.purge("conversations/future"), true);
+    assert.doesNotMatch(JSON.stringify(await imported.export()), /unapplied fixture/);
+  });
+});
+
+test("conversation writes reject a stale revision after another writer or a purge", async () => {
+  await withTempMemoryRoot(async (memoryRoot) => {
+    const memory = await createMemoryTools({ memory_root: memoryRoot, approvals: { mode: "disabled" } });
+    const initial = await memory.saveConversation("race", [{ role: "user", content: "first" }]);
+    const latest = await memory.saveConversation("race", [{ role: "user", content: "current" }], {}, initial.revision);
+    await assert.rejects(memory.saveConversation("race", initial.value.messages, {}, initial.revision), /conversation changed/);
+    assert.equal((await memory.getConversation("race")).value.messages[0].content, "current");
+    await memory.purge("conversations/race");
+    await assert.rejects(memory.saveConversation("race", latest.value.messages, {}, latest.revision), /conversation changed/);
+    assert.equal(await memory.getConversation("race"), null);
+  });
+});
+
+test("Python conversion preserves the original revision and reports unsupported conversations", async () => {
+  await withTempMemoryRoot(async (root) => {
+    const config = { approvals: { mode: "disabled" } };
+    const memory = await createMemoryTools({ memory_root: path.join(root, "source"), ...config });
+    await memory.write("preferences", { model: "mock", active_provider_profile: "local",
+      enabled_skills: ["skills/owner-plan"] });
+    const image = { type: "image", url: "https://fixture.invalid/item.png" };
+    const turn = { status: "failed", code: "provider_error", message: "The fixture failed." };
+    const original = await memory.saveConversation("converted", [{ role: "user", content: [image] }], {
+      message_index: [{ message_id: "original-message", role: "user", content: [image],
+        metadata: { origin: "portable-client" }, turn }]
+    });
+    await memory.saveConversation("unsupported", [{ role: "user", content: [{ type: "unhandled", value: "preserve" }] }]);
+    const continuity = await memory.export();
+    const python = toPythonTemplate(continuity);
+    assert.deepEqual(python.unconverted, ["conversations/unsupported"]);
+    assert.deepEqual(python.conversations[0].messages[0].content, [image]);
+
+    const transferred = fromPythonTemplate({
+      conversation_records: [...python.conversations, { id: "future", messages: ["unsupported shape"] }],
+      preferences: python.preferences
+    }, continuity);
+    assert.deepEqual(transferred.conversations.find(({ key }) => key === original.key), original);
+    const transcript = structuredClone(python.conversations[0]);
+    transcript.messages.push({ role: "user", content: [{ type: "text", text: "Python continuation" }],
+      tool_calls: [], tool_call_id: null });
+    transcript.message_details.push({ id: "python-message", created_at: new Date().toISOString() });
+    const changed = fromPythonTemplate({
+      conversation_records: [transcript], preferences: { model: "second-local", active_provider_profile: "local" }
+    }, continuity);
+    const moved = changed.conversations.find(({ key }) => key === original.key).value;
+    assert.deepEqual(moved.metadata.message_index[0].turn, turn);
+    assert.deepEqual(moved.metadata.message_index[0].metadata, { origin: "portable-client" });
+    assert.equal(moved.metadata.message_index[1].message_id, "python-message");
+    assert.deepEqual(changed.entries.find(({ key }) => key === "preferences").value,
+      { model: "second-local", active_provider_profile: "local", enabled_skills: ["skills/owner-plan"] });
+    const target = path.join(root, "target");
+    const gaps = await importMemoryData(transferred, target);
+    assert.ok(gaps.some(({ path }) => path === "conversations/unsupported"));
+    const destination = await createMemoryTools({ memory_root: target, ...config });
+    assert.deepEqual((await destination.getConversation("converted")).value.messages[0].content, [image]);
+    assert.match(JSON.stringify((await destination.export()).unapplied_import), /unsupported shape/);
+    await destination.purge("conversations/future");
+    assert.doesNotMatch(JSON.stringify(await destination.export()), /unsupported shape/);
   });
 });

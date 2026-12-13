@@ -19,6 +19,7 @@ interface MemoryRecord<TValue = unknown> {
   value: TValue;
   created_at: string;
   updated_at: string;
+  revision?: string;
 }
 
 interface MemoryListQuery {
@@ -38,6 +39,18 @@ interface PersistedConversationMessage {
   created_at?: string;
   model?: string;
   provider?: string;
+  metadata?: Record<string, unknown>;
+  turn?: { status: "pending" } | GatewayTurnOutcome;
+}
+
+export type GatewayTurnOutcome =
+  | { status: "completed" }
+  | { status: "failed"; code: string; message: string };
+
+export class GatewayConversationNotFoundError extends Error {
+  constructor() {
+    super("Conversation was not found.");
+  }
 }
 
 export interface GatewayMemoryContract {
@@ -50,7 +63,9 @@ export interface GatewayMemoryContract {
   saveConversation?(
     conversationId: string,
     messages: CanonicalMessage[],
-    metadata?: Record<string, unknown>
+    metadata?: Record<string, unknown>,
+    expectedRevision?: string,
+    signal?: AbortSignal
   ): Promise<MemoryRecord<PersistedConversationValue>>;
 }
 
@@ -73,19 +88,35 @@ export interface AppendConversationMessagesResult {
 }
 
 export interface GatewayConversationStore {
-  createConversation(metadata?: Record<string, unknown>): Promise<{ conversation_id: string }>;
+  createConversation(metadata?: Record<string, unknown>, signal?: AbortSignal): Promise<{ conversation_id: string }>;
   hasConversation(conversationId: string): Promise<boolean>;
   getConversationMessages(conversationId: string): Promise<CanonicalMessage[] | null>;
+  startTurn(
+    conversationId: string | undefined,
+    content: ContentPart[],
+    metadata?: Record<string, unknown>,
+    signal?: AbortSignal
+  ): Promise<AppendConversationMessageResult & { incomplete_turns: ReadonlySet<number> }>;
+  finishTurn(
+    conversationId: string,
+    userMessageId: string,
+    messages: CanonicalMessage[],
+    outcome: GatewayTurnOutcome,
+    provenance: { model: string; provider: string },
+    signal?: AbortSignal
+  ): Promise<AppendConversationMessagesResult>;
   appendMessage(
     conversationId: string,
     role: "user" | "assistant",
     content: string | ContentPart[],
-    provenance?: { model: string; provider: string }
+    provenance?: { model: string; provider: string },
+    signal?: AbortSignal
   ): Promise<AppendConversationMessageResult>;
   appendMessages(
     conversationId: string,
     messages: CanonicalMessage[],
-    provenance?: { model: string; provider: string }
+    provenance?: { model: string; provider: string },
+    signal?: AbortSignal
   ): Promise<AppendConversationMessagesResult>;
   listConversations(): Promise<GatewayConversationSummary[]>;
   getConversationDetail(conversationId: string): Promise<GatewayConversationDetail | null>;
@@ -147,17 +178,41 @@ function readMessageIndex(metadata: Record<string, unknown>): PersistedConversat
     ) {
       continue;
     }
+    const turn = candidate.turn;
     parsed.push({
       message_id: candidate.message_id,
       role: candidate.role,
       content: candidate.content,
       ...(typeof candidate.created_at === "string" ? { created_at: candidate.created_at } : {}),
       ...(typeof candidate.model === "string" ? { model: candidate.model } : {}),
-      ...(typeof candidate.provider === "string" ? { provider: candidate.provider } : {})
+      ...(typeof candidate.provider === "string" ? { provider: candidate.provider } : {}),
+      ...(isObjectLike(candidate.metadata) ? { metadata: candidate.metadata } : {}),
+      ...(isObjectLike(turn) && (turn.status === "pending" || turn.status === "completed")
+        ? { turn: { status: turn.status } }
+        : isObjectLike(turn) && turn.status === "failed" &&
+            typeof turn.code === "string" && typeof turn.message === "string"
+          ? { turn: { status: "failed", code: turn.code, message: turn.message } }
+          : {})
     });
   }
 
   return parsed;
+}
+
+function alignedMessageIndex(record: MemoryRecord<PersistedConversationValue>): PersistedConversationMessage[] {
+  const metadata = readMessageIndex(record.value.metadata);
+  return record.value.messages.map((message, index) => {
+    const persisted = metadata[index];
+    if (persisted?.role === message.role && JSON.stringify(persisted.content) === JSON.stringify(message.content)) {
+      return persisted;
+    }
+    return {
+      message_id: `${record.value.conversation_id}-msg-${index + 1}`,
+      role: message.role,
+      content: message.content,
+      created_at: record.created_at
+    };
+  });
 }
 
 function normalizeConversationRecord(
@@ -180,6 +235,7 @@ function normalizeConversationRecord(
     key: record.key,
     created_at: record.created_at,
     updated_at: record.updated_at,
+    revision: record.revision,
     value: {
       conversation_id: value.conversation_id,
       messages: normalizeCanonicalMessages(value.messages),
@@ -205,7 +261,7 @@ function toConversationMessage(
   index: number,
   persistedIndex: PersistedConversationMessage[],
   fallbackCreatedAt: string
-): GatewayConversationMessage {
+): GatewayConversationMessage & { extensions?: Record<string, unknown> } {
   const persisted = persistedIndex[index];
   const fallbackId = `${conversationId}-msg-${index + 1}`;
 
@@ -214,9 +270,12 @@ function toConversationMessage(
     role: message.role,
     content: typeof message.content === "string" ? [{ type: "text", text: message.content }] : message.content,
     created_at: persisted?.created_at ?? fallbackCreatedAt,
+    ...(persisted?.metadata ? { metadata: persisted.metadata } : {}),
+    ...(persisted?.turn && persisted.turn.status !== "completed"
+      ? { extensions: { "paa.turn": persisted.turn } } : {}),
     ...(message.role === "tool" && message.tool_call_id ? { tool_call_id: message.tool_call_id } : {}),
-    ...(message.role === "assistant" && persisted?.model && persisted?.provider
-      ? { model: persisted.model, provider: persisted.provider }
+    ...(message.role === "assistant"
+      ? { model: persisted?.model ?? "unknown", provider: persisted?.provider ?? "unknown" }
       : {})
   };
 }
@@ -255,16 +314,19 @@ export function createGatewayConversationStore(config: ConversationStoreConfig):
   async function saveConversation(
     conversationId: string,
     messages: CanonicalMessage[],
-    metadata: Record<string, unknown>
+    metadata: Record<string, unknown>,
+    expectedRevision?: string,
+    signal?: AbortSignal
   ): Promise<MemoryRecord<PersistedConversationValue>> {
     if (typeof config.memory.saveConversation === "function") {
-      return config.memory.saveConversation(conversationId, messages, metadata);
+      return config.memory.saveConversation(conversationId, messages, metadata, expectedRevision, signal);
     }
 
     if (typeof config.memory.write !== "function") {
       throw new Error("Memory contract must provide saveConversation or write.");
     }
 
+    signal?.throwIfAborted();
     return config.memory.write<PersistedConversationValue>(toConversationKey(conversationId), {
       conversation_id: conversationId,
       messages,
@@ -272,15 +334,33 @@ export function createGatewayConversationStore(config: ConversationStoreConfig):
     });
   }
 
+  function indexMessages(
+    messages: CanonicalMessage[],
+    provenance?: { model: string; provider: string }
+  ): PersistedConversationMessage[] {
+    return messages.map((message) => {
+      if (message.role === "assistant" && (!provenance?.model?.trim() || !provenance.provider?.trim())) {
+        throw new Error("Assistant replies require model and provider provenance.");
+      }
+      return {
+        message_id: createMessageId(),
+        role: message.role,
+        content: message.content,
+        created_at: new Date().toISOString(),
+        ...(message.role === "assistant" ? provenance : {})
+      };
+    });
+  }
+
   return {
-    async createConversation(metadata: Record<string, unknown> = {}): Promise<{ conversation_id: string }> {
+    async createConversation(metadata: Record<string, unknown> = {}, signal?: AbortSignal): Promise<{ conversation_id: string }> {
       const conversationId = createConversationId();
       const initialMetadata: Record<string, unknown> = {
         ...metadata,
         [MESSAGE_INDEX_KEY]: []
       };
 
-      await saveConversation(conversationId, [], initialMetadata);
+      await saveConversation(conversationId, [], initialMetadata, undefined, signal);
       return { conversation_id: conversationId };
     },
 
@@ -297,46 +377,76 @@ export function createGatewayConversationStore(config: ConversationStoreConfig):
       return [...record.value.messages];
     },
 
+    async startTurn(conversationId, content, clientMetadata, signal) {
+      const existing = conversationId ? await readConversation(conversationId) : null;
+      if (conversationId && !existing) throw new GatewayConversationNotFoundError();
+      const id = conversationId ?? createConversationId();
+      const userMessage = createUserOrAssistantMessage("user", content);
+      const [entry] = indexMessages([userMessage]);
+      entry.turn = { status: "pending" };
+      entry.metadata = clientMetadata;
+      const messageIndex = existing ? alignedMessageIndex(existing) : [];
+      const incompleteTurns = new Set<number>();
+      for (const [index, message] of messageIndex.entries()) {
+        if (message.turn && message.turn.status !== "completed") incompleteTurns.add(index);
+      }
+      const messages = [...(existing?.value.messages ?? []), userMessage];
+      const metadata = {
+        ...(existing?.value.metadata ?? clientMetadata),
+        [MESSAGE_INDEX_KEY]: [...messageIndex, entry]
+      };
+      await saveConversation(id, messages, metadata, existing?.revision ?? existing?.updated_at, signal);
+      return { conversation_id: id, message_id: entry.message_id, messages, incomplete_turns: incompleteTurns };
+    },
+
+    async finishTurn(conversationId, userMessageId, messages, outcome, provenance, signal) {
+      const existing = await readConversation(conversationId);
+      if (!existing) throw new GatewayConversationNotFoundError();
+      const messageIndex = alignedMessageIndex(existing);
+      const userIndex = messageIndex.findIndex((entry) => entry.message_id === userMessageId && entry.role === "user");
+      if (userIndex === -1 || messageIndex[userIndex].turn?.status !== "pending") {
+        throw new Error("Conversation turn is no longer pending.");
+      }
+      const outputIndex = indexMessages(messages, provenance);
+      messageIndex[userIndex] = { ...messageIndex[userIndex], turn: outcome };
+      messageIndex.splice(userIndex + 1, 0, ...outputIndex);
+      const nextMessages = [...existing.value.messages];
+      nextMessages.splice(userIndex + 1, 0, ...messages);
+      const metadata = { ...existing.value.metadata, [MESSAGE_INDEX_KEY]: messageIndex };
+      await saveConversation(conversationId, nextMessages, metadata, existing.revision ?? existing.updated_at, signal);
+      return {
+        conversation_id: conversationId,
+        message_ids: outputIndex.map((entry) => entry.message_id),
+        messages: nextMessages
+      };
+    },
+
     async appendMessages(
       conversationId: string,
       messages: CanonicalMessage[],
-      provenance?: { model: string; provider: string }
+      provenance?: { model: string; provider: string },
+      signal?: AbortSignal
     ): Promise<AppendConversationMessagesResult> {
       if (!Array.isArray(messages) || messages.length === 0) {
         throw new Error("At least one conversation message is required.");
       }
-      for (const message of messages) {
-        if (message.role === "assistant" && (!provenance?.model?.trim() || !provenance?.provider?.trim())) {
-          throw new Error("Assistant replies require model and provider provenance.");
-        }
-      }
+      const appendedIndex = indexMessages(messages, provenance);
       const existing = await readConversation(conversationId);
       if (!existing) {
         throw new Error(`Conversation not found: ${conversationId}`);
       }
 
-      const messageIds = messages.map(() => createMessageId());
       const nextMessages = [...existing.value.messages, ...messages];
       const metadata = {
-        ...existing.value.metadata
+        ...existing.value.metadata,
+        [MESSAGE_INDEX_KEY]: [...alignedMessageIndex(existing), ...appendedIndex]
       };
-      const messageIndex = [
-        ...readMessageIndex(metadata),
-        ...messages.map((message, index) => ({
-          message_id: messageIds[index],
-          role: message.role,
-          content: message.content,
-          created_at: new Date().toISOString(),
-          ...(message.role === "assistant" ? { model: provenance!.model, provider: provenance!.provider } : {})
-        }))
-      ];
-      metadata[MESSAGE_INDEX_KEY] = messageIndex;
 
-      await saveConversation(conversationId, nextMessages, metadata);
+      await saveConversation(conversationId, nextMessages, metadata, existing.revision ?? existing.updated_at, signal);
 
       return {
         conversation_id: conversationId,
-        message_ids: messageIds,
+        message_ids: appendedIndex.map((entry) => entry.message_id),
         messages: nextMessages
       };
     },
@@ -345,10 +455,11 @@ export function createGatewayConversationStore(config: ConversationStoreConfig):
       conversationId: string,
       role: "user" | "assistant",
       content: string | ContentPart[],
-      provenance?: { model: string; provider: string }
+      provenance?: { model: string; provider: string },
+      signal?: AbortSignal
     ): Promise<AppendConversationMessageResult> {
       const nextMessage = createUserOrAssistantMessage(role, content);
-      const result = await this.appendMessages(conversationId, [nextMessage], provenance);
+      const result = await this.appendMessages(conversationId, [nextMessage], provenance, signal);
       return {
         conversation_id: result.conversation_id,
         message_id: result.message_ids[0],
@@ -373,7 +484,7 @@ export function createGatewayConversationStore(config: ConversationStoreConfig):
         return null;
       }
 
-      const messageIndex = readMessageIndex(record.value.metadata);
+      const messageIndex = alignedMessageIndex(record);
       const messages = record.value.messages.map((message, index) =>
         toConversationMessage(conversationId, message, index, messageIndex, record.created_at)
       );

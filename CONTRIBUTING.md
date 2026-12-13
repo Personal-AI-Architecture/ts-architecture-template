@@ -31,16 +31,22 @@ npm run check:conformance
 npm run acceptance:check
 ```
 
-If your change affects runtime behavior, include notes on expected behavior changes and test coverage in the PR description.
+Link to the relevant [PAA v1.1 criteria and proof routes](https://github.com/Personal-AI-Architecture/the-architecture/blob/v1.1/conformance/acceptance-criteria.md)
+in the pull request. Record each exercised criterion as passed or failed and
+identify criteria awaiting evidence. Apply the upstream [lock-in gate](https://github.com/Personal-AI-Architecture/the-architecture/blob/v1.1/conformance/lockin-gate.md)
+before review and the [lock-in audit](https://github.com/Personal-AI-Architecture/the-architecture/blob/v1.1/conformance/lockin-audit.md)
+before a release.
 
 ## Pull Request Guidance
 
 - Keep changes small and reviewable.
 - Prefer config-driven behavior over hard-coded provider logic.
-- Preserve public gateway request/response shape unless intentionally versioning contracts.
-- Update docs/tests alongside behavior changes.
+- Preserve the pinned PAA contracts. Record intentional template differences in the [compatibility policy](docs/paa-compatibility.md).
+- Update documentation and proof alongside behavior changes. Link the reviewed upstream spec, affected contracts and proof route when updating the pin.
 
-For major architecture or contract changes, open an issue first to align on scope.
+Propose changes to the architecture in its [source repository](https://github.com/Personal-AI-Architecture/the-architecture).
+Start with the spec. A contract change needs compatible consumer templates and
+conformance tests with stable IDs before acceptance.
 
 ## Discussion and Feedback
 

@@ -1,0 +1,64 @@
+name: Attach template archive and checksum
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing Git tag for the draft release
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-checksums-${{ inputs.tag }}
+
+jobs:
+  attach:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Archive the tagged source and attach SHA-256 checksum
+        shell: bash
+        env:
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          git check-ref-format "refs/tags/$RELEASE_TAG"
+          commit=$(git rev-parse --verify "refs/tags/$RELEASE_TAG^{commit}")
+          if [[ $(gh release view --json isDraft --jq .isDraft -- "$RELEASE_TAG") != true ]]; then
+            echo "Create a draft release for $RELEASE_TAG before attaching assets." >&2
+            exit 1
+          fi
+
+          assets=$(gh release view --json assets --jq '.assets[].name' -- "$RELEASE_TAG")
+          bundle_dir=$(mktemp -d)
+          trap 'rm -rf -- "$bundle_dir"' EXIT
+          archive=template-source.tar.gz
+          git archive --format=tar --prefix="${GH_REPO#*/}/" "$commit" |
+            gzip -n > "$bundle_dir/$archive"
+          cd "$bundle_dir"
+          sha256sum "$archive" > SHA256SUMS
+
+          missing=()
+          for asset in "$archive" SHA256SUMS; do
+            if grep -Fxq -- "$asset" <<< "$assets"; then
+              gh release download --pattern "$asset" --output "existing-$asset" -- "$RELEASE_TAG"
+              if ! cmp -s -- "$asset" "existing-$asset"; then
+                echo "Draft asset $asset differs from the generated file." >&2
+                exit 1
+              fi
+            else
+              missing+=("$asset")
+            fi
+          done
+          if (( ${#missing[@]} > 0 )); then
+            gh release upload -- "$RELEASE_TAG" "${missing[@]}"
+          fi

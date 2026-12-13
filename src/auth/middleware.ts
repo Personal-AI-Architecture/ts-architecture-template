@@ -1,4 +1,5 @@
-import { type AgentLoopActorHeaders } from "../types/contracts";
+import { randomUUID } from "node:crypto";
+import { type AgentLoopActorHeaders, type AuthContext } from "../types/contracts";
 import { emitAuditLog } from "../types/audit";
 import {
   type AuthActor,
@@ -11,6 +12,7 @@ import {
 export interface AuthMiddlewareRequest extends AuthRequest {
   method?: string;
   path?: string;
+  auth_context?: AuthContext;
   headers?: Record<string, string | string[] | undefined>;
   auth?: {
     actor: AuthActor;
@@ -161,6 +163,7 @@ export function createAuthMiddleware(config: AuthMiddlewareConfig) {
 
     const actorHeaders = config.provider.buildActorHeaders(actor);
     attachActorHeaders(effectiveRequest, actorHeaders);
+    effectiveRequest.auth_context = config.provider.issueContext(actor, effectiveRequest.correlation_id ?? randomUUID());
 
     effectiveRequest.auth = {
       actor,
