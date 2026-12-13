@@ -155,15 +155,15 @@ exports.createModelAdapter = () => ({
         permissions: ['auth_check', { resource: 'conversation', action: 'write' }],
         authdata: ['auth_export', {}],
         memory: ['memory_search', { query: 'seaside' }],
-        semantic: ['search__similar', { query: 'ocean' }],
+        semantic: ['similar', { query: 'ocean' }, 'search'],
         skill: ['skill_load', { key: 'skills/day-plan' }],
         unapproved: ['skill_load', { key: 'skills/disabled' }],
         note: ['memory_read', { path: 'documents/ordinary' }]
       };
       const selected = available[text];
       if (selected) {
-        const [name, args] = selected;
-        yield { type: 'tool-call', delta: { id: randomUUID(), name, arguments: JSON.stringify(args) } };
+        const [name, args, source_id] = selected;
+        yield { type: 'tool-call', delta: { id: randomUUID(), name, arguments: JSON.stringify(args), ...(source_id ? { source_id } : {}) } };
       } else {
         yield { type: 'text-delta', delta: { content: 'Fixture replied.' } };
       }

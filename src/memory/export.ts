@@ -1,3 +1,4 @@
+import { parseMemoryJson, stringifyMemoryJson } from "../types/json";
 declare const require: (id: string) => any;
 
 const fs = require("fs").promises as {
@@ -18,7 +19,7 @@ import {
   assertNoPendingMemoryOperation
 } from "./history";
 
-interface StoredRecord {
+export interface StoredRecord {
   key: string;
   value: unknown;
   created_at: string;
@@ -30,7 +31,7 @@ export interface MemoryExportOptions {
   memory_root: string;
 }
 
-export interface MemoryExportPayload {
+export interface MemoryExportPayload extends Partial<PortableFacets> {
   format: "paa-memory/1";
   exported_at: string;
   memory_root: string;
@@ -42,6 +43,9 @@ export interface MemoryExportPayload {
 }
 
 import { withMemoryLock } from "./lock";
+import { projectPortableFacets, type PortableFacets } from "./archive";
+import { readPurgeLedger } from "./purge-ledger";
+import { document, toPortableConversation } from "./portable-conversations";
 
 const RECORDS_DIRECTORY = "records";
 const CONVERSATION_PREFIX = "conversations/";
@@ -53,7 +57,7 @@ function isStoredRecord(value: unknown): value is StoredRecord {
 
   const candidate = value as StoredRecord;
   return (
-    typeof candidate.key === "string" &&
+    typeof candidate.key === "string" && Object.prototype.hasOwnProperty.call(candidate, "value") &&
     typeof candidate.created_at === "string" &&
     typeof candidate.updated_at === "string"
   );
@@ -65,15 +69,16 @@ async function ensureRecordsDirectory(memoryRoot: string): Promise<string> {
   return recordsPath;
 }
 
-async function readRecordFile(filePath: string): Promise<StoredRecord | null> {
+async function readRecordFile(filePath: string): Promise<StoredRecord> {
   const raw = await fs.readFile(filePath, "utf8");
-  const parsed = JSON.parse(raw) as unknown;
-  return isStoredRecord(parsed) ? parsed : null;
+  const parsed = parseMemoryJson(raw) as unknown;
+  if (!isStoredRecord(parsed)) throw new Error("Invalid Memory record in export.");
+  return parsed;
 }
 
 async function readHistoryMetadata(handle: MemoryHistoryHandle): Promise<MemoryHistoryMetadata> {
   const raw = await fs.readFile(handle.metadata_path, "utf8");
-  const parsed = JSON.parse(raw) as MemoryHistoryMetadata;
+  const parsed = parseMemoryJson(raw) as MemoryHistoryMetadata;
   return parsed;
 }
 
@@ -92,9 +97,8 @@ async function readExport(options: MemoryExportOptions): Promise<MemoryExportPay
   for (const fileName of files) {
     const fullPath = path.join(recordsPath, fileName);
     const record = await readRecordFile(fullPath);
-    if (record) {
-      records.push(record);
-    }
+    if (`${encodeURIComponent(record.key)}.json` !== fileName) throw new Error("Invalid Memory record filename.");
+    records.push(record);
   }
 
   const [history, historyMetadata] = await Promise.all([
@@ -106,9 +110,22 @@ async function readExport(options: MemoryExportOptions): Promise<MemoryExportPay
   const conversations = records.filter((record) => record.key.startsWith(CONVERSATION_PREFIX));
   let unappliedImport: unknown;
   try {
-    unappliedImport = JSON.parse(await fs.readFile(path.join(options.memory_root, "unapplied-import.json"), "utf8"));
+    unappliedImport = parseMemoryJson(await fs.readFile(path.join(options.memory_root, "unapplied-import.json"), "utf8"));
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+
+  const unsupported = conversations.filter(record => !toPortableConversation(record));
+  if (unsupported.length) {
+    const stored = document(unappliedImport);
+    const keys = new Set(unsupported.map(record => record.key));
+    unappliedImport = {
+      ...stored,
+      gaps: [...Array.isArray(stored?.gaps) ? stored.gaps : [],
+        ...unsupported.map(({ key }) => ({ path: key, reason: "Content retained without a portable projection." }))],
+      records: [...Array.isArray(stored?.records) ? stored.records : [], ...unsupported],
+      history: [...Array.isArray(stored?.history) ? stored.history : [], ...history.filter(event => keys.has(event.key))]
+    };
   }
 
   return {
@@ -119,6 +136,7 @@ async function readExport(options: MemoryExportOptions): Promise<MemoryExportPay
     conversations,
     history,
     history_metadata: historyMetadata,
+    ...projectPortableFacets(entries, conversations, history, await readPurgeLedger(historyHandle.directory)),
     ...(unappliedImport === undefined ? {} : { unapplied_import: unappliedImport })
   };
 }

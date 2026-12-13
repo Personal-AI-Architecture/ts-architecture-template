@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import {
   type CanonicalMessage,
   type ContentPart,
@@ -6,6 +7,7 @@ import {
   type ModelMessage,
   type ModelStreamChunk,
   type ModelToolDefinition,
+  type ToolCall,
   type ToolDefinition,
   normalizeToolCall,
   normalizeToolDefinition
@@ -13,6 +15,7 @@ import {
 import { emitAuditLog } from "../types/audit";
 import { installOutboundNetworkGuard, withOutboundNetworkPermit, type CredentialBinding } from "../types/network";
 import { toErrorDiagnostics } from "../types/safety";
+import { parseMemoryJson, stringifyMemoryJson } from "../types/json";
 
 interface OpenAICompatibleToolCall {
   id: string;
@@ -97,7 +100,7 @@ function mapContentPart(part: ContentPart): unknown {
   return unsupportedCapability("tool_result");
 }
 
-function mapMessage(message: ModelMessage | CanonicalMessage): OpenAICompatibleMessage {
+function mapMessage(message: ModelMessage | CanonicalMessage, wireName: (call: ToolCall) => string): OpenAICompatibleMessage {
   if (message.role === "assistant") {
     const content = message.content;
     const calls = typeof content === "string" ? [] : content.filter(part => part.type === "tool_call");
@@ -106,7 +109,7 @@ function mapMessage(message: ModelMessage | CanonicalMessage): OpenAICompatibleM
     const mappedCalls = toolCalls.map(normalizeToolCall).filter((call) => call !== undefined).map((call) => ({
       id: call.id,
       type: "function" as const,
-      function: { name: call.name, arguments: JSON.stringify(call.arguments) }
+      function: { name: wireName(call), arguments: stringifyMemoryJson(call.arguments) }
     }));
     return {
       role: message.role,
@@ -120,7 +123,7 @@ function mapMessage(message: ModelMessage | CanonicalMessage): OpenAICompatibleM
       ? message.content.find(part => part.type === "tool_result") : undefined;
     return {
       role: message.role,
-      content: resultPart ? JSON.stringify(resultPart.result) ?? "null" :
+      content: resultPart ? stringifyMemoryJson(resultPart.result) ?? "null" :
         typeof message.content === "string" ? message.content : message.content.map(mapContentPart),
       tool_call_id: resultPart?.tool_call_id ?? ("tool_call_id" in message ? message.tool_call_id : undefined)
     };
@@ -132,7 +135,7 @@ function mapMessage(message: ModelMessage | CanonicalMessage): OpenAICompatibleM
   };
 }
 
-function mapTool(tool: ModelToolDefinition | ToolDefinition): OpenAICompatibleTool {
+function mapTool(tool: ModelToolDefinition | ToolDefinition, wireName: (tool: ToolDefinition) => string): OpenAICompatibleTool {
   const normalized = normalizeToolDefinition(tool);
   if (!normalized) {
     throw new Error("Model request contains an invalid tool definition.");
@@ -141,10 +144,41 @@ function mapTool(tool: ModelToolDefinition | ToolDefinition): OpenAICompatibleTo
   return {
     type: "function",
     function: {
-      name: normalized.name,
+      name: wireName(normalized),
       description: normalized.authorization === "not_permitted"
         ? `Not permitted for this actor. ${normalized.description}` : normalized.description,
       parameters: normalized.parameters
+    }
+  };
+}
+
+function openAIToolNames(request: ModelChatRequest) {
+  const byWireName = new Map<string, { name: string; source_id: string }>();
+  const wireNames = new Map<string, string>();
+  const key = (name: string, source: string) => JSON.stringify([name, source]);
+  const tools = request.tools.map(normalizeToolDefinition).filter(tool => tool !== undefined);
+  const reserved = new Set(tools.map(tool => tool.name));
+  function register(name: string, source: string, wire: string) {
+    const identity = key(name, source);
+    if (!/^[A-Za-z0-9_-]{1,64}$/.test(wire) || byWireName.has(wire) || (wire !== name && reserved.has(wire))) {
+      let iteration = 0;
+      do {
+        wire = "paa_" + createHash("sha256").update(identity + iteration++).digest("hex").slice(0, 56);
+      } while (reserved.has(wire) || byWireName.has(wire));
+    }
+    wireNames.set(identity, wire);
+    byWireName.set(wire, { name, source_id: source });
+  }
+  for (const tool of tools) {
+    const source = tool.source ?? "internal";
+    const isExternal = tool.source_kind !== undefined && tool.source_kind !== "builtin";
+    const wire = isExternal && !tool.name.startsWith(`${source}__`) ? `${source}__${tool.name}` : tool.name;
+    register(tool.name, source, wire);
+  }
+  return {
+    byWireName,
+    wireName(name: string, source = "internal"): string {
+      return wireNames.get(key(name, source)) ?? name;
     }
   };
 }
@@ -214,7 +248,7 @@ async function* parseSseChunks(body: AsyncIterable<Uint8Array>): AsyncGenerator<
       if (data) {
         let payload: unknown;
         try {
-          payload = JSON.parse(data);
+          payload = parseMemoryJson(data);
         } catch {
           throw new Error("The model provider sent an invalid stream event.");
         }
@@ -226,19 +260,20 @@ async function* parseSseChunks(body: AsyncIterable<Uint8Array>): AsyncGenerator<
 }
 
 export function mapModelRequestToOpenAIPayload(
-  request: ModelChatRequest
+  request: ModelChatRequest, names = openAIToolNames(request)
 ): OpenAICompatiblePayload {
   if (!request.model?.trim() || !request.provider?.trim()) {
     throw new Error("Model API request requires model and provider.");
   }
-  const messages = request.messages.map(mapMessage);
+  const messages = request.messages.map((message) =>
+    mapMessage(message, (call) => names.wireName(call.name, call.source_id)));
   if (request.context_data?.length) {
     // This transport has no context_data field. Keep the data in a separate,
     // unprivileged message and give only the fixed adapter guidance system rank.
     const firstConversationMessage = messages.findIndex(({ role }) => role !== "system");
     messages.splice(firstConversationMessage < 0 ? messages.length : firstConversationMessage, 0, {
       role: "user",
-      content: `PAA context data: ${JSON.stringify(request.context_data)}`
+      content: `PAA context data: ${stringifyMemoryJson(request.context_data)}`
     });
     messages.unshift({
       role: "system",
@@ -248,7 +283,7 @@ export function mapModelRequestToOpenAIPayload(
   return {
     model: request.model,
     messages,
-    tools: request.tools.map((tool) => mapTool(tool)),
+    tools: request.tools.map((tool) => mapTool(tool, (definition) => names.wireName(definition.name, definition.source))),
     stream: true,
     ...(request.max_tokens === undefined ? {} : { max_tokens: request.max_tokens }),
     ...(request.temperature === undefined ? {} : { temperature: request.temperature })
@@ -260,7 +295,7 @@ function* mapOpenAIChunkToModelChunks(payload: unknown): Generator<ModelStreamCh
   if (!root) return;
 
   if (root.error) {
-    yield { type: "error", delta: normalizedProviderFailure(JSON.stringify(root)) ?? { code: "provider_error" } };
+    yield { type: "error", delta: normalizedProviderFailure(stringifyMemoryJson(root)) ?? { code: "provider_error" } };
     return;
   }
   if (typeof root.type === "string") {
@@ -315,11 +350,11 @@ async function* providerPayloads(response: OpenAICompatibleResponse): AsyncGener
 }
 
 async function* canonicalProviderStream(
-  response: OpenAICompatibleResponse, request: ModelChatRequest
+  response: OpenAICompatibleResponse, names: ReturnType<typeof openAIToolNames>
 ): AsyncGenerator<ModelStreamChunk> {
-  const tools = request.tools.map(normalizeToolDefinition);
   const calls = new Map<number | string, ProviderToolCall>();
   let latestKey: number | string | undefined;
+  let wroteText = false;
 
   function toToolChunk(call: ProviderToolCall, complete: boolean): ModelStreamChunk | undefined {
     if (!call.id || !call.name) {
@@ -328,7 +363,7 @@ async function* canonicalProviderStream(
     }
     const normalized = normalizeToolCall({ id: call.id, name: call.name, arguments: call.argumentsText });
     if (!normalized || (!complete && normalized.invalid_arguments)) return;
-    const argumentsSignature = JSON.stringify([call.id, call.name, normalized.arguments]);
+    const argumentsSignature = stringifyMemoryJson([call.id, call.name, normalized.arguments]);
     if (call.emitted !== undefined) {
       if (complete && (call.emitted !== argumentsSignature || normalized.invalid_arguments)) {
         throw new Error("The model provider changed a previously announced tool call.");
@@ -336,15 +371,19 @@ async function* canonicalProviderStream(
       return;
     }
     call.emitted = argumentsSignature;
-    const source = tools.find((tool) => tool?.name === call.name)?.source ?? "internal";
-    return { type: "tool-call", delta: { ...normalized, source_id: source } };
+    const known = names.byWireName.get(call.name);
+    const qualified = /^([a-z0-9][a-z0-9-]*)__([A-Za-z0-9_-]+)$/.exec(call.name);
+    const identity = known ?? (qualified ? { name: qualified[2], source_id: qualified[1] } : { source_id: "internal" });
+    return { type: "tool-call", delta: { ...normalized, ...identity } };
   }
 
   for await (const payload of providerPayloads(response)) {
     const chunks = payload === STREAM_DONE ? [{ type: "done" } as ModelStreamChunk] : mapOpenAIChunkToModelChunks(payload);
     for (const chunk of chunks) {
       if (chunk.type === "text-delta") {
-        yield { type: "text-delta", delta: { content: toStringValue(chunk.delta?.content ?? chunk.delta?.text) } };
+        const content = toStringValue(chunk.delta?.content ?? chunk.delta?.text);
+        wroteText ||= content.trim().length > 0;
+        yield { type: "text-delta", delta: { content } };
       }
       if (chunk.type === "error") {
         yield { type: "error", delta: { code: "provider_error", message: "The model provider failed.", ...chunk.delta } };
@@ -357,7 +396,7 @@ async function* canonicalProviderStream(
         const call = calls.get(key) ?? { id: "", name: "", argumentsText: "" };
         call.id = toStringValue(id) || call.id;
         call.name = toStringValue(name) || call.name;
-        call.argumentsText += typeof args === "string" ? args : asRecord(args) ? JSON.stringify(args) : "";
+        call.argumentsText += typeof args === "string" ? args : asRecord(args) ? stringifyMemoryJson(args) : "";
         calls.set(key, call);
         for (const pending of calls.values()) {
           if (pending.emitted !== undefined) continue;
@@ -370,6 +409,10 @@ async function* canonicalProviderStream(
         const reason = toStringValue(chunk.delta?.finish_reason);
         if (reason && !["stop", "length", "max_tokens", "tool_calls", "function_call"].includes(reason)) {
           yield { type: "error", delta: { code: "provider_error", message: "The model provider ended the reply before completion." } };
+          return;
+        }
+        if (calls.size === 0 && !wroteText) {
+          yield { type: "error", delta: { code: "provider_error", message: "The model ended without an assistant reply." } };
           return;
         }
         for (const call of calls.values()) {
@@ -470,7 +513,8 @@ export function createOpenAICompatibleAdapter(config: OpenAICompatibleAdapterCon
         throw new Error("Selected provider profile has no base URL.");
       }
       const endpoint = openAICompletionEndpoint(baseUrl);
-      const payload = mapModelRequestToOpenAIPayload(request);
+      const names = openAIToolNames(request);
+      const payload = mapModelRequestToOpenAIPayload(request, names);
       const headers: Record<string, string> = {
         "content-type": "application/json",
         ...config.default_headers
@@ -508,7 +552,7 @@ export function createOpenAICompatibleAdapter(config: OpenAICompatibleAdapterCon
             return fetcher(endpoint, {
               method: "POST",
               headers,
-              body: JSON.stringify(payload),
+              body: stringifyMemoryJson(payload),
               redirect: "error",
               signal
             });
@@ -544,7 +588,7 @@ export function createOpenAICompatibleAdapter(config: OpenAICompatibleAdapterCon
         throw new Error(`Provider request failed (${response.status} ${response.statusText})`);
       }
 
-      for await (const chunk of canonicalProviderStream(response, request)) {
+      for await (const chunk of canonicalProviderStream(response, names)) {
         if (chunk.type === "done" || chunk.type === "error") {
           emitAuditLog({
             category: "network", action: "provider_response",

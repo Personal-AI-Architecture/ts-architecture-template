@@ -1,5 +1,6 @@
 import type { ToolDefinition } from "../types/contracts";
 import { withOutboundNetworkPermit } from "../types/network";
+import { parseMemoryJson, stringifyMemoryJson } from "../types/json";
 
 export interface McpToolSourceConfig {
   id: string;
@@ -63,6 +64,38 @@ export async function listMcpTools(id: string, send: McpSend, signal?: AbortSign
   return definitions;
 }
 
+async function readMcpStream(response: Response, id: number): Promise<McpResult> {
+  const reader = response.body?.getReader();
+  if (!reader) throw new Error("MCP response has no event stream.");
+  const decoder = new TextDecoder();
+  let pending = "";
+  let data: string[] = [];
+  let bytes = 0;
+  try {
+    while (true) {
+      const chunk = await reader.read();
+      bytes += chunk.value?.byteLength ?? 0;
+      if (bytes > 1024 * 1024) throw new Error("MCP response exceeded its size limit.");
+      pending += decoder.decode(chunk.value, { stream: !chunk.done });
+      let newline: number;
+      while ((newline = pending.indexOf("\n")) !== -1) {
+        const line = pending.slice(0, newline).replace(/\r$/, "");
+        pending = pending.slice(newline + 1);
+        if (line.startsWith("data:")) data.push(line.slice(5).replace(/^ /, ""));
+        if (!line && data.length) {
+          const message = parseMemoryJson(data.join("\n"));
+          if (message?.id === id) return readMcpResult(message, id);
+          data = [];
+        }
+      }
+      if (chunk.done) throw new Error("MCP event stream ended before its response.");
+    }
+  } finally {
+    void reader.cancel().catch(() => {});
+    reader.releaseLock();
+  }
+}
+
 export function createMcpToolSource(config: McpToolSourceConfig, transport: typeof fetch = fetch): McpToolSource {
   if (!config.id.trim() || !/^https?:\/\//.test(config.url)) throw new Error("Invalid MCP source configuration.");
   let sessionId: string | undefined;
@@ -85,17 +118,13 @@ export function createMcpToolSource(config: McpToolSourceConfig, transport: type
         "MCP-Protocol-Version": PROTOCOL_VERSION,
         ...(sessionId ? { "Mcp-Session-Id": sessionId } : {})
       },
-      body: JSON.stringify({ jsonrpc: "2.0", ...(notification ? {} : { id, params: params ?? {} }), method })
+      body: stringifyMemoryJson({ jsonrpc: "2.0", ...(notification ? {} : { id, params: params ?? {} }), method })
     }));
     if (!response.ok) throw new Error(`MCP request failed (${response.status}).`);
     sessionId = response.headers.get("Mcp-Session-Id") ?? sessionId;
     if (notification) return {};
-    const body = await response.text();
-    const message = response.headers.get("content-type")?.includes("text/event-stream")
-      ? body.split(/\r?\n/).filter((line) => line.startsWith("data:")).map((line) => line.slice(5).trim())
-        .filter(Boolean).map((line) => JSON.parse(line)).find((item) => item?.id === id)
-      : JSON.parse(body);
-    return readMcpResult(message, id);
+    if (response.headers.get("content-type")?.includes("text/event-stream")) return readMcpStream(response, id);
+    return readMcpResult(parseMemoryJson(await response.text()), id);
   }
 
   return {

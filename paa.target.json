@@ -17,7 +17,7 @@
     },
     {
       "name": "integration",
-      "command": "node --test test/integration/*.test.js"
+      "command": "node scripts/run-tests.js test/integration"
     },
     {
       "name": "conformance",

@@ -262,6 +262,29 @@ test("revocation cancels issued contexts and login recovery leaves the vault loc
   });
 });
 
+test("login replacement invalidates a previously issued context even when the owner ID is unchanged", async () => {
+  await withTempRoot(async stateRoot => {
+    const token = "first-owner-token";
+    const replacement = "another-owner-token-of-sufficient-length";
+    const ownerId = "local-owner";
+    const provider = await createAuthProvider({ state_root: stateRoot, owner_actor_id: ownerId,
+      seed_actors: [{ actor_id: ownerId, token, permissions: ["*"] }] });
+    const login = value => provider.authenticate({ headers: { authorization: `Bearer ${value}` } });
+    const actor = await login(token);
+    const context = provider.issueContext(actor, "previous-credential");
+    const previous = provider.contextSignal(context);
+    const action = { resource: "approval", action: "decide" };
+    assert.equal(await provider.authorizeContext(context, action), true);
+    await resetOwnerLogin(stateRoot, ownerId, replacement);
+    assert.equal(await provider.authorizeContext(context, action), false);
+    assert.equal(previous.aborted, true);
+    assert.equal(await login(token), null);
+    const recovered = provider.issueContext(await login(replacement), "replacement-credential");
+    assert.equal(await provider.authorizeContext(recovered, action), true);
+    assert.equal(provider.contextSignal(recovered).aborted, false);
+  });
+});
+
 test("Auth rejects invented, expired and revoked identities and limits approval authority", async () => {
   await withTempRoot(async stateRoot => {
     const config = {

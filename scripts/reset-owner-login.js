@@ -5,11 +5,16 @@ const { resetOwnerLogin } = require('../src/auth/provider.ts');
 const { openAuditStore } = require('../src/auth/audit.ts');
 const { emitAuditLog, withAuditContext } = require('../src/types/audit.ts');
 const { loadStarterRuntime } = require('./starter-runtime.js');
+const { ownerToken, resolvedLocation, contains } = require('./owner-token.js');
 
 async function main() {
   const { memory_root } = loadStarterRuntime();
   const root = process.env.PAA_AUTH_STATE_ROOT || `${memory_root}-auth`;
-  const token = process.env.PAA_DEMO_API_KEY;
+  if (process.env.PAA_OWNER_TOKEN_FILE &&
+      contains(resolvedLocation(memory_root), resolvedLocation(process.env.PAA_OWNER_TOKEN_FILE))) {
+    throw new Error('Keep private credential files outside Memory.');
+  }
+  const token = ownerToken();
   const audit = await openAuditStore(root);
   await withAuditContext({ actor_id: 'local-owner', correlation_id: randomUUID(), write: audit.write }, async () => {
     emitAuditLog({ category: 'identity', action: 'login_reset_requested', outcome: 'success' });

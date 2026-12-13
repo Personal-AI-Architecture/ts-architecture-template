@@ -83,3 +83,22 @@ jobs:
 
       - name: Validate configured provider and model
         run: node paa-validator/bin/paa-provider-target.js --target paa.target.json
+
+  validate-native:
+    strategy:
+      matrix:
+        host: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.host }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+      - run: npm ci
+      - run: npm exec -- tsc --noEmit
+      - run: npm run check:conformance
+      - run: npm run acceptance:check
+      - run: npm test
+      - run: node scripts/run-tests.js test/integration

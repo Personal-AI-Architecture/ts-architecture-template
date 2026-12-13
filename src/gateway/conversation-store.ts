@@ -5,6 +5,7 @@ const crypto = require("crypto") as {
   randomBytes(size: number): { toString(encoding: string): string };
 };
 
+import { isDeepStrictEqual } from "node:util";
 import {
   type CanonicalMessage,
   type ContentPart,
@@ -40,6 +41,7 @@ interface PersistedConversationMessage {
   model?: string;
   provider?: string;
   metadata?: Record<string, unknown>;
+  extensions?: Record<string, unknown>;
   turn?: { status: "pending" } | GatewayTurnOutcome;
 }
 
@@ -188,6 +190,7 @@ function readMessageIndex(metadata: Record<string, unknown>): PersistedConversat
       ...(typeof candidate.model === "string" ? { model: candidate.model } : {}),
       ...(typeof candidate.provider === "string" ? { provider: candidate.provider } : {}),
       ...(isObjectLike(candidate.metadata) ? { metadata: candidate.metadata } : {}),
+      ...(isObjectLike(candidate.extensions) ? { extensions: candidate.extensions } : {}),
       ...(isObjectLike(turn) && (turn.status === "pending" || turn.status === "completed")
         ? { turn: { status: turn.status } }
         : isObjectLike(turn) && turn.status === "failed" &&
@@ -204,7 +207,7 @@ function alignedMessageIndex(record: MemoryRecord<PersistedConversationValue>): 
   const metadata = readMessageIndex(record.value.metadata);
   return record.value.messages.map((message, index) => {
     const persisted = metadata[index];
-    if (persisted?.role === message.role && JSON.stringify(persisted.content) === JSON.stringify(message.content)) {
+    if (persisted?.role === message.role && isDeepStrictEqual(persisted.content, message.content)) {
       return persisted;
     }
     return {
@@ -262,9 +265,11 @@ function toConversationMessage(
   index: number,
   persistedIndex: PersistedConversationMessage[],
   fallbackCreatedAt: string
-): GatewayConversationMessage & { extensions?: Record<string, unknown> } {
+): GatewayConversationMessage {
   const persisted = persistedIndex[index];
   const fallbackId = `${conversationId}-msg-${index + 1}`;
+  const extensions = { ...message.extensions, ...persisted?.extensions };
+  if (persisted?.turn && persisted.turn.status !== "completed") extensions["paa.turn"] = persisted.turn;
 
   return {
     id: persisted?.message_id ?? fallbackId,
@@ -272,8 +277,7 @@ function toConversationMessage(
     content: typeof message.content === "string" ? [{ type: "text", text: message.content }] : message.content,
     created_at: persisted?.created_at ?? fallbackCreatedAt,
     ...(persisted?.metadata ? { metadata: persisted.metadata } : {}),
-    ...(persisted?.turn && persisted.turn.status !== "completed"
-      ? { extensions: { "paa.turn": persisted.turn } } : {}),
+    ...(Object.keys(extensions).length > 0 ? { extensions } : {}),
     ...(message.role === "tool" && message.tool_call_id ? { tool_call_id: message.tool_call_id } : {}),
     ...(message.role === "assistant"
       ? { model: persisted?.model ?? "unknown", provider: persisted?.provider ?? "unknown" }
@@ -494,6 +498,7 @@ export function createGatewayConversationStore(config: ConversationStoreConfig):
       return {
         id: conversationId,
         messages,
+        ...(typeof record.value.metadata.title === "string" ? { title: record.value.metadata.title } : {}),
         created_at: record.created_at,
         updated_at: record.updated_at
       };

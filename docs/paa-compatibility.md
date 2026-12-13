@@ -42,6 +42,18 @@ cross-component payload must remain valid against the pinned PAA contracts.
   retain the extension as a compatibility alias through one template
   release before removing the alias.
 
+- `EXT-006` — The owner client uses the starter disclosure endpoint and
+  `If-PAA-Model-Selection` to confirm a current model destination.
+  An outdated confirmation returns `409 model_selection_changed` before
+  the message is saved or sent. Existing canonical clients may omit this
+  header. The extension will remain until the pinned Gateway contract
+  defines an equivalent exchange.
+- `EXT-007` — Starter owner routes support `?format=portable` for Memory
+  export and `/owner/auth/portable` for portable Auth history. The existing
+  owner export keeps its legacy shape. Imported Auth records require
+  independent verification to confer authority. These starter routes
+  remain available while the shared archive format is version 1.
+
 Extensions must not change the pinned PAA contract files. Any new extension
 requires a new entry here, a compatibility test, and an explicit removal or
 versioning policy.

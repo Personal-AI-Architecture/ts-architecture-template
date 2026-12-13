@@ -1,5 +1,5 @@
 const assert = require('node:assert/strict');
-const { randomUUID } = require('node:crypto');
+const { createCipheriv, randomBytes, randomUUID } = require('node:crypto');
 const { once } = require('node:events');
 const { mkdtemp, rm } = require('node:fs/promises');
 const { createServer } = require('node:http');
@@ -9,7 +9,7 @@ const { test } = require('node:test');
 require('../../scripts/ts-require.js').installTypeScriptRequire();
 const { createOpenAICompatibleAdapter } = require('../../src/adapters/openai-compatible.ts');
 const {
-  exportProtectedVault, importProtectedVault, openCredentialVault, rebindVaultCredential, setVaultCredential
+  exportProtectedVault, importPortableVault, importProtectedVault, openCredentialVault, rebindVaultCredential, setVaultCredential
 } = require('../../src/auth/vault.ts');
 const { createAuthProvider } = require('../../src/auth/provider.ts');
 const { createMemoryTools } = require('../../src/memory/tools.ts');
@@ -110,6 +110,48 @@ test('credential transport enforces exported bounds, redirects and explicit issu
     assert.ok(!ordinary.includes(transferable) && !ordinary.includes(restricted));
   } finally {
     await Promise.all([first.close(), second.close()]);
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('portable peer vault imports require an owner key and explicit equivalent service bindings', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'paa-peer-vault-'));
+  const passphrase = randomUUID();
+  const key = randomBytes(32);
+  const encodedKey = Buffer.from(key.toString('hex'));
+  const secret = randomUUID();
+  const oldEndpoint = 'https://provider.invalid/v1/chat/completions';
+  const excludedEndpoint = 'https://other.invalid/v1/chat/completions';
+  const peers = { 'fixture-ref': { destination: oldEndpoint, purpose: 'model.completions', secret,
+    issuer_destinations: [oldEndpoint] } };
+  try {
+    for (const [format, encoding] of [
+      ['paa-rust-aes-256-gcm-v1', 'hex'], ['paa-python-aes-256-gcm-v1', 'base64url']
+    ]) {
+      const nonce = randomBytes(12);
+      const cipher = createCipheriv('aes-256-gcm', key, nonce);
+      cipher.setAAD(Buffer.from(format));
+      const ciphertext = Buffer.concat([cipher.update(JSON.stringify(peers)), cipher.final(), cipher.getAuthTag()]);
+      const envelope = { format, nonce: nonce.toString(encoding), ciphertext: ciphertext.toString(encoding) };
+      const destination = join(root, encoding);
+      const services = new Map([['fixture-ref', 'local-provider']]);
+      await assert.rejects(importPortableVault(destination, envelope, Buffer.from(randomBytes(32).toString('hex')),
+        services, passphrase), /could not be unlocked/);
+      await assert.rejects(importPortableVault(destination, envelope, encodedKey, new Map(), passphrase), /explicit service mapping/);
+      assert.equal(await exportProtectedVault(destination), null);
+      await importPortableVault(destination, envelope, encodedKey, services, passphrase);
+      const vault = await openCredentialVault(destination, passphrase);
+      const binding = { service: 'local-provider', destination: oldEndpoint, purpose: 'model.chat' };
+      assert.equal(vault.resolve('fixture-ref', binding), secret);
+      assert.throws(() => vault.resolve('fixture-ref', { ...binding, service: 'other-provider' }), /unavailable/);
+      assert.throws(() => vault.resolve('fixture-ref', { ...binding, purpose: 'tool.mcp' }), /unavailable/);
+      await assert.rejects(rebindVaultCredential(destination, 'fixture-ref', excludedEndpoint, passphrase), /credential/i);
+      await assert.rejects(importPortableVault(destination, envelope, encodedKey, services, passphrase), { code: 'EEXIST' });
+      assert.ok(!JSON.stringify(await exportProtectedVault(destination)).includes(secret));
+    }
+  } finally {
+    key.fill(0);
+    encodedKey.fill(0);
     await rm(root, { recursive: true, force: true });
   }
 });

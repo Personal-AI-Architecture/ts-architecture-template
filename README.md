@@ -69,22 +69,33 @@ The executable checks cover this starter's text-message journey and declared com
 
 ### Start the live Gateway
 
-Generate a local owner token with `openssl rand -hex 24`, store it outside
-Memory, and set `PAA_DEMO_API_KEY` to that value. Then start the HTTP server:
+Create a local owner token outside Memory, then start the Gateway. On Linux
+and macOS, use an owner-only token file.
 
 ```bash
-export PAA_DEMO_API_KEY='replace-with-a-local-test-token'
+(umask 077 && openssl rand -hex 24 > "$HOME/.paa-typescript-owner-token")
+export PAA_OWNER_TOKEN_FILE="$HOME/.paa-typescript-owner-token"
 npm start
 ```
 
-Send a canonical PAA message from another terminal:
+Set the same credential source in a second terminal. On Windows, set
+`PAA_DEMO_API_KEY` in both private PowerShell sessions instead of using
+`PAA_OWNER_TOKEN_FILE`.
 
 ```bash
-curl -N -X POST http://127.0.0.1:8000/conversations/messages \
-  -H 'Content-Type: application/json' \
-  -H "X-API-Key: $PAA_DEMO_API_KEY" \
-  -d '{"content":[{"type":"text","text":"Explain PAA."}]}'
+npm run client -- model
+npm run client -- send "Explain PAA."
+npm run client -- list
+npm run client -- show CONVERSATION_ID
+npm run client -- resume CONVERSATION_ID "Can you give an example?"
 ```
+
+The client displays the selected provider, endpoint and processing location
+before it asks permission to send the message. In scripts, run `model` and
+pass that exact selection ID with `--confirm-selection ID`. The Gateway
+checks it again immediately before processing the request. Set
+`PAA_GATEWAY_URL` for a remote HTTPS Gateway and
+`PAA_GATEWAY_CA_FILE` when it uses a private certificate authority.
 
 The server accepts `X-API-Key` and Bearer auth, rejects requests over 1 MiB,
 and saves conversations under `RUNTIME_MEMORY_ROOT` (default
@@ -109,7 +120,10 @@ ID and conservative context limit in `model_context_limits`; never put the API
 key value in this file or Memory. The `api_key_env` field names the environment
 variable holding the key; it is `OPENROUTER_API_KEY` in this example, while the
 single-profile path above uses `PAA_MODEL_API_KEY`. `PAA_DEFAULT_PROVIDER` and
-`PAA_MODEL_ID` seed owner preferences only when they do not yet exist.
+`PAA_MODEL_ID` narrow the starter selection. New Memory gets a selection
+when exactly one configured pair matches, and existing owner preferences
+take precedence. With several matching pairs, save the chosen model and
+provider using the owner preferences route before sending a message.
 
 ```json
 {"provider_profiles":{"openrouter":{"base_url":"https://openrouter.ai/api/v1","api_key_env":"OPENROUTER_API_KEY","model_context_limits":{"first-model-id":8192,"second-model-id":8192}}}}
@@ -249,13 +263,50 @@ through the built-in `tool_discover` search and definition loader.
 ### Inspect where the model runs
 
 Authenticated `GET /owner/model-disclosure` shows the selected model and
-provider, the endpoint origin, whether processing is local or remote, and the
+provider, the endpoint, processing location relative to the Gateway, and the
 data the model sees. The starter prints this disclosure at boot and flushes
 the corresponding `X-PAA-Model-Destination`, `X-PAA-Model-Location` and
 `X-PAA-Model-Disclosure` response headers before dispatching a turn. A
 loopback profile is treated as a directly hosted local model by default.
 If it proxies to an off-device model, set `"processing_location": "remote"`
 in that provider profile.
+
+### Move owner data
+
+`npm run client -- export --portable` produces the shared Memory archive with
+canonical conversation records, revisions, settings, purge evidence, and
+portable Auth history. Import records into an empty Memory root with
+`node scripts/import-memory.js source.json target-memory`. When restoring an
+older archive, provide the latest export with `--latest-purge-ledger latest.json`
+so later permanent deletions remain in effect. After starting the new Gateway,
+`npm run client -- transfer-status` reports unavailable settings.
+
+The owner can stage portable Auth history through
+`POST /owner/auth/portable/import` with `{"confirm":true,"archive":{...}}`.
+`GET /owner/auth/portable` exports Auth history. Staged records are inactive.
+The signed-grant flow verifies a grant for one immutable Memory revision.
+For an exact, unconditional read policy imported from another template,
+independently verify the recipient's identity and their new Ed25519 public
+key. Review the archived identity, policy, and original Memory revision.
+Send those records as `identity`, `policy`, `public_key`, and `source_revision`
+to `POST /owner/auth/grants/prepare-reviewed`, with `confirm: true` and
+`confirm_identity_and_scope` set to the verified identity ID. The recipient
+signs the fresh challenge, then the owner submits its `challenge_id` and
+`signature` to `POST /owner/auth/grants/activate` with `confirm: true`.
+The reviewed grant covers only the original logical Memory path and read
+action. Broader and conditional records remain staged.
+
+### Update or remove a local installation
+
+Keep Memory and Auth in separate directories outside the checkout. Install
+a new checkout alongside the working checkout and install its locked
+dependencies. Stop the working Gateway before starting the new checkout
+with the same owner state and credentials. If startup fails, stop the new
+process and restart the previous checkout against the same state. Apply or
+remove product defaults with the existing manifest command so conflicts
+with owner edits stay visible. To remove the runtime, stop the Gateway
+and remove its checkout. Owner data and credentials remain in their
+configured directories.
 
 ### Recover interrupted Memory operations
 
@@ -286,7 +337,16 @@ and supply the vault passphrase to the Gateway at launch. For an MCP source
 use its configured source ID, its exact endpoint URL, and purpose `tool.mcp`.
 `node scripts/credential-vault.js export` returns encrypted data.
 `node scripts/credential-vault.js import <file>` imports it into a fresh Auth
-directory after the owner unlocks it.
+directory after the owner unlocks it. To import a compatible Go, Java,
+Python, or Rust envelope, supply its separate source key using
+`PAA_SOURCE_VAULT_KEY_FILE` or a private process environment
+`PAA_SOURCE_VAULT_KEY`. Supply a locally chosen TypeScript vault passphrase
+and a JSON object mapping every credential reference to its configured
+TypeScript service ID, then run:
+
+```bash
+node scripts/credential-vault.js import-portable peer-vault.json service-map.json --confirm
+```
 
 Set `PAA_VAULT_ISSUER_DESTINATIONS` to a JSON array of exact completion URLs
 when an issuer restricts a credential to specific destinations. To change a

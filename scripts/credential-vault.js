@@ -2,7 +2,8 @@
 const { readFile } = require('node:fs/promises');
 require('./ts-require.js').installTypeScriptRequire();
 const { loadStarterRuntime } = require('./starter-runtime.js');
-const { exportProtectedVault, importProtectedVault, rebindVaultCredential, setVaultCredential } = require('../src/auth/vault.ts');
+const { privateFile, resolvedLocation, contains } = require('./owner-token.js');
+const { exportProtectedVault, importProtectedVault, importPortableVault, rebindVaultCredential, setVaultCredential } = require('../src/auth/vault.ts');
 
 async function main() {
   const [action, ...args] = process.argv.slice(2);
@@ -22,8 +23,27 @@ async function main() {
     process.stdout.write(JSON.stringify(value) + '\n');
   } else if (action === 'import' && args.length === 1) {
     await importProtectedVault(root, JSON.parse(await readFile(args[0], 'utf8')), passphrase);
+  } else if (action === 'import-portable' && args.length === 3 && args[2] === '--confirm') {
+    const keyFile = process.env.PAA_SOURCE_VAULT_KEY_FILE;
+    const keyValue = process.env.PAA_SOURCE_VAULT_KEY;
+    if (Boolean(keyFile) === Boolean(keyValue)) throw new Error('Supply one separate source vault key.');
+    if (keyFile && contains(resolvedLocation(memory_root), resolvedLocation(keyFile))) {
+      throw new Error('Keep the source vault key outside Memory.');
+    }
+    const archive = JSON.parse(await readFile(args[0], 'utf8'));
+    const mapping = JSON.parse(await readFile(args[1], 'utf8'));
+    if (!mapping || typeof mapping !== 'object' || Array.isArray(mapping)) {
+      throw new Error('Supply an object mapping source credential references to TypeScript service IDs.');
+    }
+    const key = keyFile ? privateFile(keyFile) : Buffer.from(keyValue, 'utf8');
+    try {
+      await importPortableVault(root, archive.protected_credentials ?? archive, key,
+        new Map(Object.entries(mapping)), passphrase);
+    } finally {
+      key.fill(0);
+    }
   } else {
-    throw new Error('Usage: credential-vault.js set <id> <service> <destination> <purpose> | rebind <id> <destination> --confirm | export | import <file>');
+    throw new Error('Usage: credential-vault.js set <id> <service> <destination> <purpose> | rebind <id> <destination> --confirm | export | import <file> | import-portable <file> <service-map.json> --confirm');
   }
 }
 

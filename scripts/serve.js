@@ -3,7 +3,7 @@ const http = require('node:http');
 const https = require('node:https');
 const fs = require('node:fs');
 const path = require('node:path');
-const { randomUUID } = require('node:crypto');
+const { createHash, randomUUID } = require('node:crypto');
 const { installTypeScriptRequire } = require('./ts-require.js');
 installTypeScriptRequire();
 
@@ -24,12 +24,15 @@ const { createAuthProvider } = require('../src/auth/provider.ts');
 const { createAuthMiddleware } = require('../src/auth/middleware.ts');
 const { createAuthTools } = require('../src/auth/tools.ts');
 const { createToolApprovals } = require('../src/auth/approvals.ts');
+const { createPortableAuthArchive } = require('../src/auth/portable.ts');
 const { openAuditStore } = require('../src/auth/audit.ts');
 const { createGrantAuthority, GrantError } = require('../src/auth/grants.ts');
 const { openCredentialVault, exportProtectedVault, verifyEnvironmentBindings } = require('../src/auth/vault.ts');
 const { AuditUnavailableError, emitAuditLog, withAuditContext } = require('../src/types/audit.ts');
 const { installOutboundNetworkGuard, isLoopbackHost, requireProtectedEndpoint } = require('../src/types/network.ts');
 const { combineAbortSignals } = require('../src/types/cancellation.ts');
+const { parseMemoryJson, stringifyMemoryJson } = require('../src/types/json.ts');
+const { ownerToken, resolvedLocation, contains } = require('./owner-token.js');
 
 const MAX_REQUEST_BYTES = 1024 * 1024;
 const MAX_DRAIN_BYTES = 4 * 1024 * 1024;
@@ -39,7 +42,7 @@ const validSkillKey = key => typeof key === 'string' && key.length <= 200 &&
 
 function sendJson(response, status, value) {
   response.writeHead(status, { 'Content-Type': 'application/json' });
-  response.end(JSON.stringify(value));
+  response.end(stringifyMemoryJson(value));
 }
 
 async function withToolTimeout(signal, operation) {
@@ -57,11 +60,20 @@ async function withToolTimeout(signal, operation) {
 }
 
 async function main() {
-  const token = process.env.PAA_DEMO_API_KEY;
-  if (!token) throw new Error('Set PAA_DEMO_API_KEY to a local test token before starting.');
   const runtime = loadStarterRuntime();
   if (runtime.auth_mode !== 'enforced') throw new Error('The HTTP starter requires enforced Auth.');
   const authRoot = process.env.PAA_AUTH_STATE_ROOT || `${runtime.memory_root}-auth`;
+  const memoryDirectory = resolvedLocation(runtime.memory_root);
+  const authDirectory = resolvedLocation(authRoot);
+  if (contains(memoryDirectory, authDirectory) || contains(authDirectory, memoryDirectory)) {
+    throw new Error('Memory and Auth must use separate directories.');
+  }
+  const credentialFiles = [process.env.PAA_OWNER_TOKEN_FILE, process.env.PAA_TLS_KEY_FILE].filter(Boolean)
+    .map(resolvedLocation);
+  if (credentialFiles.some(file => contains(memoryDirectory, file))) {
+    throw new Error('Keep private credential files outside Memory.');
+  }
+  const token = ownerToken();
   const vault = process.env.PAA_VAULT_PASSPHRASE
     ? await openCredentialVault(authRoot, process.env.PAA_VAULT_PASSPHRASE) : undefined;
   const host = process.env.PAA_HOST || '127.0.0.1';
@@ -143,13 +155,21 @@ async function main() {
   const memory = await loadRuntimeFactory('PAA_MEMORY_MODULE', 'createMemoryTools', createMemoryTools)({
     memory_root: runtime.memory_root,
     approvals: { decide: authProvider.decideApproval } });
-  const grants = await createGrantAuthority(authRoot, memory.read);
+  const grants = await createGrantAuthority(authRoot, memory.read, async id =>
+    id === OWNER_ACTOR_ID || (await authTools.auth_export()).actors.some(actor => actor.actor_id === id));
   const exportOwnerAuth = async () => ({ ...await authTools.auth_export(), portable_grants: await grants.export() });
-  const defaultProvider = process.env.PAA_DEFAULT_PROVIDER || (external ? Object.keys(profiles)[0] : 'local');
-  const defaultModel = process.env.PAA_MODEL_ID || (external ? Object.keys(profiles[defaultProvider]?.model_context_limits || {})[0] : 'mock');
-  if (!(await memory.read('preferences'))) {
-    if (!defaultModel) throw new Error('Configure a default model in the selected provider profile.');
-    await memory.write('preferences', { model: defaultModel, active_provider_profile: defaultProvider }, null);
+  const portableAuth = createPortableAuthArchive(authRoot);
+  const exportPortableAuth = async () => portableAuth.export(await authTools.auth_export(), await grants.export());
+  const configuredSelections = external
+    ? Object.entries(profiles).flatMap(([provider, profile]) =>
+      Object.keys(profile.model_context_limits).map(model => ({ provider, model })))
+    : [{ provider: 'local', model: 'mock' }];
+  const defaults = configuredSelections.filter(({ provider, model }) =>
+    (!process.env.PAA_DEFAULT_PROVIDER || process.env.PAA_DEFAULT_PROVIDER === provider) &&
+    (!process.env.PAA_MODEL_ID || process.env.PAA_MODEL_ID === model));
+  if (defaults.length === 1 && !(await memory.read('preferences'))) {
+    const { model, provider } = defaults[0];
+    await memory.write('preferences', { model, active_provider_profile: provider }, null);
   }
   const bootstrapPrompt = await getBootstrapPrompt(memory, process.env.PAA_MEMORY_ENTRY_POINT);
   function describeSelection(model, provider) {
@@ -163,8 +183,11 @@ async function main() {
     const location = profile
       ? profile.processing_location ?? (isLoopbackHost(new URL(destination).hostname) ? 'local' : 'remote')
       : 'local';
-    const message = `The model runs ${location === 'local' ? 'on this device' : 'on another machine'} (endpoint: ${destination}). It sees the data sent to it, including your current message, selected history, and any tool results used in the turn.`;
-    return { model, provider, disclosure: { destination, location, message } };
+    const endpoint = !profile ? destination
+      : customModelAdapter ? profile.base_url : openAICompletionEndpoint(profile.base_url);
+    const selection_id = createHash('sha256').update(JSON.stringify([model, provider, endpoint, location])).digest('hex');
+    const message = `The model runs ${location === 'local' ? 'on the Gateway device' : 'on another machine'} (endpoint: ${endpoint}). It sees the data sent to it, including your current message, selected history, and any tool results used in the turn.`;
+    return { model, provider, selection_id, disclosure: { destination, endpoint, location, message } };
   }
   async function currentSelection() {
     const { value } = await memory.read('preferences') ?? {};
@@ -185,21 +208,19 @@ async function main() {
     if (!fs.statSync(directory).isDirectory() || /[,"\r\n]/.test(directory)) {
       throw new Error('Tool scope must be a directory supported by Docker bind mounts.');
     }
-    function contains(parent, child) {
-      const relative = path.relative(parent, child);
-      return relative === '' || (relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative));
-    }
-    for (const privateDirectory of [runtime.memory_root, authRoot]) {
-      const privateRoot = fs.realpathSync(privateDirectory);
-      if (contains(directory, privateRoot) || contains(privateRoot, directory)) {
+    for (const privateDirectory of [memoryDirectory, authDirectory]) {
+      if (contains(directory, privateDirectory) || contains(privateDirectory, directory)) {
         throw new Error('Tool scope cannot overlap owner Memory or Auth.');
       }
+    }
+    if (credentialFiles.some(file => contains(directory, file))) {
+      throw new Error('Tool scope cannot include private credential files.');
     }
     return directory;
   }
 
   const sourceAdapters = await Promise.all(sourceConfig.map(async source => {
-    if (!/^[a-z0-9][a-z0-9-]*$/.test(source?.id ?? '') || !runtime.tool_sources.includes(source.id)) {
+    if (!/^[a-z0-9][a-z0-9-]*$/.test(source?.id ?? '') || source.id === 'internal' || !runtime.tool_sources.includes(source.id)) {
       throw new Error('A tool source needs a valid ID listed in tool_sources.');
     }
     if (source.adapter_module !== undefined) {
@@ -241,9 +262,18 @@ async function main() {
   }));
   if (new Set(sourceAdapters.map(source => source.id)).size !== sourceAdapters.length) throw new Error('Duplicate MCP source ID.');
   const discoveryName = 'tool_discover';
+  const preferenceToolName = (source, name) => source === 'internal' ? name : `${source}__${name}`;
+  function selectedToolNames(preferences, visibility) {
+    if (Array.isArray(preferences?.always_send_tools)) return preferences.always_send_tools;
+    if (!Array.isArray(visibility)) return undefined;
+    return visibility.filter(tool => tool && tool.visibility !== 'discoverable' &&
+      typeof tool.source_id === 'string' && typeof tool.name === 'string')
+      .map(tool => preferenceToolName(tool.source_id, tool.name));
+  }
   async function loadTools(signal, authContext) {
     const authorize = call => authProvider.authorizeContext(authContext,
-      { resource: `tool:${call.source_id}:${call.name}`, action: 'execute' });
+      { resource: `tool:${call.source_id}:${preferenceToolName(call.source_id, call.name)}`, action: 'execute' });
+    const sourceHandlers = new Map();
     const memoryQueries = [
       ['memory_read', 'Read an owner Memory record by path', 'path', input => memory.read(input.path)],
       ['memory_list', 'List owner Memory records by path prefix', 'prefix', input => memory.list({ prefix: input.prefix })],
@@ -304,21 +334,25 @@ async function main() {
       context.load_owner_skill(key, instructions);
       return { loaded: key };
     };
-    const alwaysSend = new Set(Array.isArray(preferences?.always_send_tools)
-      ? preferences.always_send_tools : tools.map(tool => tool.name));
+    const visibility = (await memory.read('tool-visibility'))?.value;
+    const selected = selectedToolNames(preferences, visibility) ?? [];
+    const builtinDefaults = Array.isArray(preferences?.always_send_tools) ? [] : tools.map(tool => tool.name);
+    const alwaysSend = new Set([...builtinDefaults, ...selected]);
     alwaysSend.add(discoveryName);
     const selectedTools = new Set(alwaysSend);
     handlers[discoveryName] = async input => {
       if (typeof input.name === 'string' && input.name && input.query === undefined) {
-        const tool = tools.find(candidate => candidate.name === input.name);
+        const tool = tools.find(candidate => preferenceToolName(candidate.source, candidate.name) === input.name);
         if (!tool) return { error: 'tool_not_allowed' };
-        selectedTools.add(tool.name);
+        selectedTools.add(preferenceToolName(tool.source, tool.name));
         return tool;
       }
       if (typeof input.query !== 'string' || input.name !== undefined) throw new Error('Use one tool name or discovery query.');
       const query = input.query.trim().toLowerCase();
-      return tools.filter(tool => `${tool.name} ${tool.description}`.toLowerCase().includes(query))
-        .slice(0, 10).map(({ name, source, description, authorization }) => ({ name, source, description, authorization }));
+      return tools.filter(tool =>
+        `${preferenceToolName(tool.source, tool.name)} ${tool.description}`.toLowerCase().includes(query))
+        .slice(0, 10).map(({ name, source, description, authorization }) =>
+          ({ name: preferenceToolName(source, name), source, description, authorization }));
     };
     const catalog = [{
       id: 'internal', trust: 'shipped', isolation: 'in-process', available: true,
@@ -345,32 +379,35 @@ async function main() {
         continue;
       }
       entry.available = true;
+      const sourceCalls = new Map();
+      sourceHandlers.set(id, sourceCalls);
       for (const definition of definitions) {
         const alias = `${id}__${definition.name}`;
         entry.tools.push(alias);
-        tools.push({ name: alias, description: definition.description ?? '', parameters: definition.parameters ?? {},
+        tools.push({ name: definition.name, description: definition.description ?? '', parameters: definition.parameters ?? {},
           source: id, source_kind: kind, mutates_state: definition.mutates_state === true });
-        handlers[alias] = async (input, context) => {
+        sourceCalls.set(definition.name, async (input, context) => {
           const result = await withToolTimeout(context.signal,
             boundedSignal => adapter.call(definition.name, input, boundedSignal));
           if (result?.isError === true) throw new Error('The tool reported that the operation failed.');
           return result;
-        };
+        });
       }
     }
     await Promise.all(tools.map(async tool => {
-      tool.category = alwaysSend.has(tool.name) ? 'always-send' : 'discoverable';
+      tool.category = alwaysSend.has(preferenceToolName(tool.source, tool.name)) ? 'always-send' : 'discoverable';
       tool.authorization = await authorize({ source_id: tool.source, name: tool.name }) ? 'permitted' : 'not_permitted';
     }));
-    return { tools, catalog, select_model_tool_names: () => selectedTools,
+    return { tools, catalog, select_model_tools: tool => selectedTools.has(preferenceToolName(tool.source, tool.name)),
       tool_executor: createToolExecutor({
-        tools, handlers, allowed_tool_sources: [...runtime.tool_sources, 'internal'],
+        tools, handlers, source_handlers: sourceHandlers, allowed_tool_sources: [...runtime.tool_sources, 'internal'],
         approval_gate: createApprovalGate({ decide: authProvider.decideApproval }),
         async request_approval(call, context, mutatesState) {
-          const policy = await authProvider.approvalPolicy({ action: 'tool.execute.write', target: call.name }, !mutatesState);
+          const target = preferenceToolName(call.source_id, call.name);
+          const policy = await authProvider.approvalPolicy({ action: 'tool.execute.write', target }, !mutatesState);
           if (policy !== 'prompt') return mutatesState || policy === undefined ? undefined : policy === 'allow';
           if (!context.emit_approval) return false;
-          return toolApprovals.request({ tool_call_id: call.id, tool_name: call.name, context: authContext,
+          return toolApprovals.request({ tool_call_id: call.id, tool_name: target, context: authContext,
             signal: context.signal, emit: context.emit_approval });
         },
         authorize
@@ -382,7 +419,8 @@ async function main() {
     conversation_store: store,
     require_auth_context: true,
     agent_loop_handler: await loadRuntimeFactory('PAA_AGENT_LOOP_MODULE', 'createAgentLoopChatHandler', createAgentLoopChatHandler)({
-      model_adapter: modelAdapter, bootstrap_prompt: bootstrapPrompt, tools: [], load_tools: loadTools,
+      model_adapter: modelAdapter, bootstrap_prompt: bootstrapPrompt, bootstrap_actor_id: OWNER_ACTOR_ID,
+      tools: [], load_tools: loadTools,
       verify_auth_context: context => authProvider.verifyContext(context),
       authorize_turn: context => authProvider.authorizeContext(context, { resource: 'conversation', action: 'write' })
         .catch(error => {
@@ -443,7 +481,7 @@ async function main() {
           }
           chunks.push(chunk);
         }
-        try { body = JSON.parse(Buffer.concat(chunks).toString('utf8')); }
+        try { body = parseMemoryJson(new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks))); }
         catch { sendJson(response, 400, { code: 'invalid_request', message: 'Malformed JSON.' }); return; }
       }
       if (sharedOperation) {
@@ -489,6 +527,11 @@ async function main() {
           sendJson(response, 200, await grants.prepare(body.envelope, body.issuer_fingerprint));
           return;
         }
+        if (operation === 'prepare-reviewed') {
+          sendJson(response, 200, await grants.prepareReviewed(body.identity, body.policy, body.public_key,
+            body.source_revision, body.confirm_identity_and_scope, portableAuth.verifyExactRead));
+          return;
+        }
         if (operation === 'activate') {
           sendJson(response, 200, await grants.activate(body.challenge_id, body.signature));
           return;
@@ -502,7 +545,8 @@ async function main() {
       }
       if (['/owner/memory/export', '/owner/memory/restore', '/owner/memory/purge', '/owner/auth/export',
         '/owner/auth/revoke', '/owner/auth/tool-approvals', '/owner/model-disclosure', '/owner/tools',
-        '/owner/preferences', '/owner/memory/import-gaps'].includes(request.url)) {
+        '/owner/preferences', '/owner/memory/import-gaps', '/owner/memory/compatibility',
+        '/owner/memory/export?format=portable', '/owner/auth/portable', '/owner/auth/portable/import'].includes(request.url)) {
         if (authorized.actor?.actor_id !== OWNER_ACTOR_ID) {
           sendJson(response, 403, { code: 'forbidden', message: 'Owner authorization required.' });
           return;
@@ -512,6 +556,20 @@ async function main() {
         const payload = await exportOwnerAuth();
         response.setHeader('Cache-Control', 'no-store');
         sendJson(response, 200, payload);
+        return;
+      }
+      if (request.url === '/owner/auth/portable' && request.method === 'GET') {
+        response.setHeader('Cache-Control', 'no-store');
+        sendJson(response, 200, await exportPortableAuth());
+        return;
+      }
+      if (request.url === '/owner/auth/portable/import' && request.method === 'POST') {
+        if (body?.confirm !== true) {
+          sendJson(response, 400, { code: 'invalid_request', message: 'Explicit owner confirmation is required.' });
+          return;
+        }
+        response.setHeader('Cache-Control', 'no-store');
+        sendJson(response, 200, await portableAuth.stage(body.archive));
         return;
       }
       if (request.url === '/owner/auth/revoke' && request.method === 'POST') {
@@ -533,14 +591,25 @@ async function main() {
         sendJson(response, 200, { tool: body.tool, decision: body.decision });
         return;
       }
-      if (request.url === '/owner/memory/export' && request.method === 'GET') {
-        const payload = { ...await memory.export(), auth: await exportOwnerAuth(),
+      if (['/owner/memory/export', '/owner/memory/export?format=portable'].includes(request.url) && request.method === 'GET') {
+        const portable = request.url.endsWith('?format=portable');
+        const snapshot = await memory.export();
+        const fields = ['format', 'exported_at', 'conversation_records', 'record_versions', 'preferences',
+          'tool_visibility', 'purge_ledger', 'conversation_purge_ledger', 'purged_path_fingerprints', 'unapplied_import'];
+        const records = portable ? Object.fromEntries(fields.map(key => [key, snapshot[key]])) : snapshot;
+        if (portable && Array.isArray(snapshot.preferences?.always_send_tools)) {
+          records.tool_visibility = snapshot.preferences.always_send_tools.map(name => {
+            const alias = /^([a-z0-9][a-z0-9-]*)__([A-Za-z0-9_-]+)$/.exec(name);
+            return alias ? { source_id: alias[1], name: alias[2] } : { source_id: 'internal', name };
+          });
+        }
+        const payload = { ...records, auth: await (portable ? exportPortableAuth() : exportOwnerAuth()),
           protected_credentials: await exportProtectedVault(authRoot) };
         response.setHeader('Cache-Control', 'no-store');
         sendJson(response, 200, payload);
         return;
       }
-      if (request.url === '/owner/memory/import-gaps' && request.method === 'GET') {
+      if (['/owner/memory/import-gaps', '/owner/memory/compatibility'].includes(request.url) && request.method === 'GET') {
         const snapshot = await memory.export();
         const saved = snapshot.entries.find(record => record.key === 'preferences')?.value;
         const gaps = Array.isArray(snapshot.unapplied_import?.gaps) ? [...snapshot.unapplied_import.gaps] : [];
@@ -549,11 +618,12 @@ async function main() {
           if (!selection.disclosure) gaps.push({ path: 'preferences.model',
             reason: 'The saved model and provider pair is unavailable on this installation.' });
         }
-        if (Array.isArray(saved?.always_send_tools) && saved.always_send_tools.length) {
+        const savedTools = selectedToolNames(saved, snapshot.tool_visibility);
+        if (savedTools?.length) {
           const context = authorized.request.auth_context;
           const { tools } = await loadTools(authProvider.contextSignal(context), context);
-          const activeNames = new Set(tools.map(tool => tool.name));
-          for (const name of saved.always_send_tools) {
+          const activeNames = new Set(tools.map(tool => preferenceToolName(tool.source, tool.name)));
+          for (const name of savedTools) {
             if (!activeNames.has(name)) gaps.push({ path: 'preferences.always_send_tools',
               reason: 'A saved tool is unavailable on this installation.', tool: name });
           }
@@ -563,6 +633,25 @@ async function main() {
           for (const key of saved.enabled_skills) {
             if (!keys.has(key)) gaps.push({ path: 'preferences.enabled_skills',
               reason: 'An enabled skill is unavailable on this installation.', skill: key });
+          }
+        }
+        if (!customModelAdapter) {
+          for (const conversation of snapshot.conversation_records ?? []) {
+            const unsupported = new Set();
+            for (const message of conversation.messages ?? []) {
+              for (const part of message.content ?? []) {
+                if (part.type === 'image' && (!openAICompatible || !/^(https?:\/\/|data:image\/)/i.test(part.url))) {
+                  unsupported.add('image_input');
+                }
+                if (part.type === 'file' && (!openAICompatible || !/^data:[^;,]+;base64,/i.test(part.url))) {
+                  unsupported.add('file_input');
+                }
+              }
+            }
+            for (const capability of unsupported) {
+              gaps.push({ path: 'conversations/' + conversation.id, capability,
+                reason: 'Saved content is preserved but the configured adapter cannot replay it.' });
+            }
           }
         }
         response.setHeader('Cache-Control', 'no-store');
@@ -608,7 +697,7 @@ async function main() {
       if (request.method === 'GET' && request.url === '/owner/tools') {
         const { catalog, tools } = await loadTools(authProvider.contextSignal(authorized.request.auth_context), authorized.request.auth_context);
         response.setHeader('Cache-Control', 'no-store');
-        sendJson(response, 200, { sources: catalog, always_send_tools: tools.filter(tool => tool.category === 'always-send').map(tool => tool.name) });
+        sendJson(response, 200, { sources: catalog, always_send_tools: tools.filter(tool => tool.category === 'always-send').map(tool => preferenceToolName(tool.source, tool.name)) });
         return;
       }
       if (request.url === '/owner/preferences') {
@@ -652,12 +741,12 @@ async function main() {
       const authSignal = authProvider.contextSignal(authorized.request.auth_context);
       const routed = await routes.handle({ method: request.method, path: request.url,
         headers: authorized.request.headers, auth_context: authorized.request.auth_context,
-        signal: authSignal ? combineAbortSignals([authSignal, client.signal]) : client.signal, body });
+        signal: authSignal ? combineAbortSignals([authSignal, client.signal]) : client.signal, auth_signal: authSignal, body });
       response.writeHead(routed.status, routed.headers);
-      if (!routed.stream) { response.end(JSON.stringify(routed.body ?? {})); return; }
+      if (!routed.stream) { response.end(stringifyMemoryJson(routed.body ?? {})); return; }
       response.flushHeaders();
       for await (const event of routed.stream) {
-        response.write(`event: ${event.event}\ndata: ${JSON.stringify(event.data ?? {})}\n\n`);
+        response.write(`event: ${event.event}\ndata: ${stringifyMemoryJson(event.data ?? {})}\n\n`);
       }
       response.end();
     } catch (error) {
@@ -684,7 +773,10 @@ async function main() {
     }
   }
   console.log(initialSelection.disclosure?.message ?? 'The selected model or provider is unavailable.');
-  server.listen(port, host, () => console.log(`PAA TypeScript starter listening at ${certificate ? 'https' : 'http'}://${host}:${port}`));
+  server.listen(port, host, () => {
+    const displayHost = host.includes(':') ? `[${host}]` : host;
+    console.log(`PAA TypeScript starter listening at ${certificate ? 'https' : 'http'}://${displayHost}:${server.address().port}`);
+  });
 }
 
 main().catch(error => { console.error(error); process.exitCode = 1; });

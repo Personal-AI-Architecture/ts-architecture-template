@@ -248,10 +248,10 @@ test("agent loop executes multiple tool calls in parallel within one turn", asyn
   assert.equal(events[events.length - 1].event, "done");
 });
 
-test("live provider frames retain assistant text and both interleaved tool calls", async () => {
+test("provider frames retain assistant text and two interleaved tools with the same name", async () => {
   const requests = [];
   const tools = ["a", "b"].map((name) => ({
-    ...configuredTool, name: `lookup_${name}`, source: `source-${name}`
+    ...configuredTool, name: "lookup", source: `source-${name}`, source_kind: "mcp"
   }));
   const adapter = createOpenAICompatibleAdapter({
     provider_profiles: { local: {
@@ -261,8 +261,8 @@ test("live provider frames retain assistant text and both interleaved tool calls
       requests.push(JSON.parse(init.body));
       const choices = requests.length === 1 ? [
         { delta: { content: "Looking up both. ", tool_calls: [
-          { id: "call-a", index: 0, function: { name: "lookup_a", arguments: '{"value":' } },
-          { id: "call-b", index: 1, function: { name: "lookup_b", arguments: '{"value":' } }
+          { id: "call-a", index: 0, function: { name: requests[0].tools[0].function.name, arguments: '{"value":' } },
+          { id: "call-b", index: 1, function: { name: requests[0].tools[1].function.name, arguments: '{"value":' } }
         ] } },
         { delta: { tool_calls: [
           { index: 1, function: { arguments: '2}' } },
@@ -278,7 +278,10 @@ test("live provider frames retain assistant text and both interleaved tool calls
     model_adapter: adapter,
     tools,
     tool_executor: createToolExecutor({
-      tools, handlers: { lookup_a: (input) => input.value, lookup_b: (input) => input.value }
+      tools, source_handlers: new Map([
+        ["source-a", new Map([["lookup", (input) => "a:" + input.value]])],
+        ["source-b", new Map([["lookup", (input) => "b:" + input.value]])]
+      ])
     })
   });
   const events = await collectEvents(loop.run({
@@ -288,14 +291,62 @@ test("live provider frames retain assistant text and both interleaved tool calls
   }));
 
   assert.deepEqual(events.filter(({ event }) => event === "tool-call")
-    .map(({ data }) => [data.id, data.source_id, data.arguments.value]).sort(),
-    [["call-a", "source-a", 1], ["call-b", "source-b", 2]]);
+    .map(({ data }) => [data.id, data.source_id, data.name, data.arguments.value]).sort(),
+    [["call-a", "source-a", "lookup", 1], ["call-b", "source-b", "lookup", 2]]);
   assert.deepEqual(events.filter(({ event }) => event === "tool-result")
     .map(({ data }) => [data.id, data.source_id, data.output]),
-    [["call-a", "source-a", "1"], ["call-b", "source-b", "2"]]);
+    [["call-a", "source-a", "a:1"], ["call-b", "source-b", "b:2"]]);
   assert.deepEqual(requests[1].messages[1].content, [{ type: "text", text: "Looking up both. " }]);
+  const wireNames = requests[0].tools.map(tool => tool.function.name);
+  assert.equal(new Set(wireNames).size, 2);
+  assert.deepEqual(requests[1].messages[1].tool_calls.map(call => call.function.name), wireNames);
   assert.deepEqual(requests[1].messages.slice(2).map((message) => message.tool_call_id), ["call-a", "call-b"]);
   assert.equal(events.at(-1).event, "done");
+});
+
+test("internal cancellation is targeted by correlation ID and idempotent", { timeout: 5000 }, async () => {
+  const waiting = new Set();
+  const handler = createAgentLoopChatHandler({
+    tools: [],
+    verify_auth_context: context => context?.actor?.id === "approved",
+    model_adapter: {
+      name: "held",
+      async *stream(request, signal) {
+        const message = request.messages[0].content[0].text;
+        waiting.add(message);
+        yield { type: "text-delta", delta: { content: message } };
+        if (message === "cancel me") {
+          if (signal.aborted) return;
+          await new Promise(resolve => signal.addEventListener("abort", resolve, { once: true }));
+        }
+        yield { type: "done", delta: { finish_reason: "stop" } };
+      }
+    }
+  });
+  function turn(correlation_id, text) {
+    return handler.handle({ method: "POST", path: "/agent-loop/chat", body: {
+      messages: [{ role: "user", content: [{ type: "text", text }] }],
+      model: "mock", provider: "local",
+      auth_context: { actor: { id: "approved" }, correlation_id }, metadata: { correlation_id }
+    } });
+  }
+  const cancel = correlation_id => handler.cancel({ method: "POST", path: "/agent-loop/cancel",
+    body: { correlation_id, reason: "auth_revoked" } });
+  const first = turn("cancelled", "cancel me");
+  const second = turn("other", "keep me");
+  await Promise.all([first.next(), second.next()]);
+  assert.deepEqual([...waiting].sort(), ["cancel me", "keep me"]);
+  assert.equal(cancel("unknown").body.status, "not_found");
+  const terminal = first.next();
+  assert.equal(cancel("cancelled").body.status, "accepted");
+  assert.equal(cancel("cancelled").body.status, "accepted");
+  assert.deepEqual((await terminal).value.data, {
+    code: "auth_error", message: "The active turn was cancelled.", _event_type: "error", correlation_id: "cancelled"
+  });
+  assert.equal(cancel("cancelled").body.status, "already_finished");
+  assert.equal((await second.next()).value.event, "done");
+  assert.equal((await first.next()).done, true);
+  assert.equal((await second.next()).done, true);
 });
 
 test("agent loop emits provider_error when adapter throws", async () => {

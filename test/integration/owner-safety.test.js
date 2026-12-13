@@ -199,6 +199,89 @@ test('a portable grant needs the source signature, original agent key and exact 
   }
 });
 
+test('reviewed portable policies grant only exact logical Memory reads to an independently verified key', async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'paa-reviewed-read-'));
+  const memoryRoot = path.join(root, 'memory');
+  const authRoot = path.join(root, 'auth');
+  const target = 'notes/exact';
+  const original = generateKeyPairSync('ed25519');
+  const unrelated = generateKeyPairSync('ed25519');
+  const publicKey = pair => pair.publicKey.export({ format: 'der', type: 'spki' }).toString('base64url');
+  const proof = (challenge, pair = original) => ({ challenge_id: challenge.challenge_id,
+    signature: sign(null, Buffer.from(challenge.message), pair.privateKey).toString('base64url') });
+  let gateway;
+  try {
+    const memory = await createMemoryTools({ memory_root: memoryRoot, approvals: { decide: () => true } });
+    const record = await memory.write(target, { text: 'original review fixture' });
+    await memory.write('notes/other', { text: 'outside the granted path' });
+    const identity = { id: 'reviewed-actor', type: 'service', display_name: 'Portable fixture',
+      status: 'active', created: '2026-01-01T00:00:00Z' };
+    const competing = { ...identity, id: 'other-actor' };
+    const policy = { id: 'exact-policy', subject: identity.id, resource: `memory:/${target}`, action: 'read', effect: 'allow' };
+    const competingPolicy = { ...policy, id: 'competing-policy', subject: competing.id };
+    const archive = { identities: [identity, competing], policies: [policy, competingPolicy],
+      audit: [{ id: 'large-audit', details: { value: 0 } }] };
+    gateway = await localGateway(memoryRoot, authRoot);
+    const owner = (action, fields) => gateway.request('/owner/auth/grants/' + action, { confirm: true, ...fields });
+    const reviewed = { identity, policy, public_key: publicKey(original), source_revision: record.revision,
+      confirm_identity_and_scope: identity.id };
+    assert.equal((await owner('prepare-reviewed', reviewed)).status, 409);
+    const large = JSON.stringify({ confirm: true, archive }).replace('"value":0', '"value":900719925474099312345');
+    const imported = await fetch(gateway.address + '/owner/auth/portable/import', { method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-API-Key': gateway.token }, body: large });
+    assert.equal(imported.status, 200);
+    assert.match(await (await gateway.request('/owner/auth/portable')).text(), /900719925474099312345/);
+    assert.equal((await owner('prepare-reviewed', { ...reviewed, policy: { ...policy, resource: 'memory:/notes/*' } })).status, 403);
+    assert.equal((await owner('prepare-reviewed', { ...reviewed, source_revision: 'other-revision' })).status, 409);
+    assert.equal((await owner('prepare-reviewed', { ...reviewed, identity: competing })).status, 403);
+    const challenge = await (await owner('prepare-reviewed', reviewed)).json();
+    assert.ok(challenge.challenge_id);
+    assert.equal((await owner('activate', proof(challenge, unrelated))).status, 403);
+    const active = await (await owner('activate', proof(challenge))).json();
+    assert.ok(active.active);
+    assert.equal((await owner('activate', proof(challenge))).status, 403);
+    assert.equal((await owner('prepare-reviewed', { ...reviewed, public_key: publicKey(unrelated) })).status, 409);
+    const readChallenge = (requested = target) => gateway.request('/shared/memory/challenge',
+      { path: requested, grant_id: active.grant_id }, false);
+    const read = (challenge, requested = target) => gateway.request('/shared/memory/read',
+      { path: requested, ...proof(challenge) }, false);
+    assert.equal((await readChallenge('notes/other')).status, 403);
+    assert.equal((await read(await (await readChallenge()).json())).status, 200);
+    await memory.edit(target, { text: 'edited record at the same path' });
+
+    await gateway.stop();
+    gateway = await localGateway(memoryRoot, authRoot, gateway.token);
+    const readEdited = await read(await (await readChallenge()).json());
+    assert.equal(readEdited.status, 200);
+    assert.equal((await readEdited.json()).value.text, 'edited record at the same path');
+    const pendingRead = await (await readChallenge()).json();
+    assert.equal((await (await owner('remove-identity', { grant_id: active.grant_id })).json()).removed, true);
+    assert.equal((await read(pendingRead)).status, 403);
+    assert.equal((await readChallenge()).status, 403);
+    const revokedArchive = await (await gateway.request('/owner/auth/portable')).json();
+    assert.ok(revokedArchive.identities.some(row => row.id === identity.id && row.status === 'revoked'));
+    assert.ok(!revokedArchive.unverified_imports.identities.some(row => row.id === identity.id));
+    assert.ok(!revokedArchive.unverified_imports.policies.some(row => row.subject === identity.id));
+
+    const deny = { ...competingPolicy, id: 'deny-parent', resource: 'memory:/notes/*', effect: 'deny' };
+    assert.equal((await gateway.request('/owner/auth/portable/import', { confirm: true, archive: { policies: [deny] } })).status, 200);
+    const current = await memory.read(target);
+    assert.equal((await owner('prepare-reviewed', { identity: competing, policy: competingPolicy,
+      public_key: publicKey(unrelated), source_revision: current.revision, confirm_identity_and_scope: competing.id })).status, 409);
+
+    await gateway.stop();
+    gateway = await localGateway(memoryRoot, path.join(root, 'fresh-auth'), gateway.token);
+    for (const imported of [archive, revokedArchive]) {
+      assert.equal((await gateway.request('/owner/auth/portable/import', { confirm: true, archive: imported })).status, 200);
+    }
+    assert.equal((await owner('prepare-reviewed', { ...reviewed, source_revision: current.revision })).status, 409);
+    assert.equal((await readChallenge()).status, 403);
+  } finally {
+    await gateway?.stop();
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
 test('owner audit failures are visible and revocation cancels a live reply before it is saved', async () => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'paa-owner-test-'));
   const token = randomBytes(24).toString('hex');
@@ -251,6 +334,8 @@ test('owner audit failures are visible and revocation cancels a live reply befor
     assert.ok((await exportMemoryData({ memory_root: memory })).entries.some(record => record.key === 'preferences'));
     await fs.rmdir(sink);
     await fs.rename(sink + '.fixture-save', sink);
+    const recoveredAudit = await (await request('/owner/auth/export')).json();
+    assert.equal(recoveredAudit.audit_records.filter(item => item.event === 'audit.unavailable').length, 1);
 
     const response = await request('/conversations/messages', { content: [{ type: 'text', text: 'saved user fixture' }] });
     const reader = response.body.getReader();
@@ -366,6 +451,7 @@ test('live Gateway discloses the provider and rejects truncated text and tool st
     const origin = `http://127.0.0.1:${provider.address().port}`;
     gateway = await localGateway(path.join(root, 'memory'), path.join(root, 'auth'), undefined, {
       RUNTIME_PROVIDER_ADAPTER: 'openai-compatible',
+      PAA_DEFAULT_PROVIDER: 'direct',
       PAA_MODEL_PROFILES_JSON: JSON.stringify({
         direct: { base_url: origin + '/v1', model_context_limits: { fixture: 8192 } },
         proxy: { base_url: origin + '/v1', processing_location: 'remote', model_context_limits: { fixture: 8192 } }
@@ -722,7 +808,10 @@ test('offline Memory recovery replays interrupted commits exactly once', { timeo
     const { createMemoryTools } = require('./src/memory/tools.ts');
     fs.renameSync = (from, to) => {
       rename(from, to);
-      if (path.basename(to) === process.argv[2]) process.kill(process.pid, 'SIGKILL');
+      if (path.basename(to) === process.argv[2]) {
+        fs.writeSync(1, 'journal checkpoint');
+        process.kill(process.pid, 'SIGKILL');
+      }
     };
     (async () => {
       const memory = await createMemoryTools({ memory_root: process.argv[1], approvals: { mode: 'disabled' } });
@@ -734,8 +823,13 @@ test('offline Memory recovery replays interrupted commits exactly once', { timeo
     await memory.write('fixture', 'before interruption');
     const steps = ['pending-change.json', 'changes.jsonl'];
     for (const [index, checkpoint] of steps.entries()) {
-      const child = spawn(process.execPath, ['-e', crashScript, root, checkpoint], { stdio: 'ignore' });
-      assert.deepEqual(await once(child, 'exit'), [null, 'SIGKILL']);
+      const child = spawn(process.execPath, ['-e', crashScript, root, checkpoint], { stdio: ['ignore', 'pipe', 'inherit'] });
+      let control = '';
+      child.stdout.on('data', chunk => { control += chunk; });
+      const [code, signal] = await once(child, 'close');
+      assert.equal(control, 'journal checkpoint');
+      if (process.platform === 'win32') assert.ok(code !== 0 || signal === 'SIGKILL');
+      else assert.deepEqual([code, signal], [null, 'SIGKILL']);
       assert.match(await fs.readFile(path.join(root, 'history', 'pending-change.json'), 'utf8'), /fixture/);
       assert.match(await fs.readFile(path.join(root, '.memory-operation.lock'), 'utf8'), /"pid":/);
       execFileSync(process.execPath, ['scripts/recover-memory.js', root, '--confirm-stopped']);

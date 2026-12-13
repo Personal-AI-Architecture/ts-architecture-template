@@ -8,8 +8,9 @@
   },
   "scripts": {
     "start": "node scripts/serve.js",
+    "client": "node scripts/client.js",
     "test": "node ./scripts/run-tests.js",
-    "test:conformance": "node --test test/conformance/*.test.js",
+    "test:conformance": "node ./scripts/run-tests.js test/conformance/*.test.js",
     "demo:onboarding": "node ./scripts/demo-onboarding.js",
     "demo:provider-swap": "node ./scripts/demo-provider-swap.js",
     "check": "npm run check:toolchain && npm run check:deps",

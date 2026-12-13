@@ -2,6 +2,7 @@ import { execFile, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { createInterface } from "node:readline";
 import { initializeMcp, listMcpTools, readMcpResult, type McpToolSource } from "./mcp-tool-source";
+import { parseMemoryJson, stringifyMemoryJson } from "../types/json";
 
 interface IsolatedMcpConfig {
   id: string;
@@ -64,7 +65,7 @@ export function createIsolatedMcpSource(config: IsolatedMcpConfig): McpToolSourc
       }
       if (failed || !pending) return;
       try {
-        const message = JSON.parse(line);
+        const message = parseMemoryJson(line);
         if (message?.id !== pending.id) return;
         const value = readMcpResult(message, pending.id);
         pending.resolve(value);
@@ -77,13 +78,13 @@ export function createIsolatedMcpSource(config: IsolatedMcpConfig): McpToolSourc
     async function send(method: string, params?: Record<string, unknown>): Promise<Record<string, unknown>> {
       if (failed) throw failed;
       if (method === "notifications/initialized") {
-        child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method }) + "\n");
+        child.stdin.write(stringifyMemoryJson({ jsonrpc: "2.0", method }) + "\n");
         return {};
       }
       const id = ++nextId;
       return new Promise((resolve, reject) => {
         pending = { id, resolve, reject };
-        child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params: params ?? {} }) + "\n");
+        child.stdin.write(stringifyMemoryJson({ jsonrpc: "2.0", id, method, params: params ?? {} }) + "\n");
       });
     }
 

@@ -1,3 +1,4 @@
+import { stringifyMemoryJson } from "./json";
 import { type CanonicalMessage, type ContentPart, type ModelMessage, type ModelToolDefinition, type ToolDefinition } from "./contracts";
 
 export type ContextLimits = Record<string, Record<string, number>>;
@@ -13,7 +14,7 @@ export function modelLimit(limits: ContextLimits, provider: string, model: strin
 export function contextCost(
   messages: (ModelMessage | CanonicalMessage)[], tools: (ModelToolDefinition | ToolDefinition)[] = [], contextData?: ContentPart[]
 ): number {
-  return new TextEncoder().encode(JSON.stringify({ messages, tools, context_data: contextData })).length + 384;
+  return new TextEncoder().encode(stringifyMemoryJson({ messages, tools, context_data: contextData })).length + 384;
 }
 
 export function selectCompleteTurns(

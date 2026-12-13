@@ -1,6 +1,8 @@
 import {
   type CanonicalMessage,
   type ContentPart,
+  type AgentLoopCancelRequest,
+  type AgentLoopCancelResponse,
   type AgentLoopChatRequest,
   type AgentLoopStreamEvent,
   type ModelAdapter,
@@ -15,17 +17,22 @@ import { toErrorDiagnostics } from "../types/safety";
 import { createErrorEvent, createDoneEvent, toProviderErrorEvent, toStreamEventFromModelChunk } from "./stream";
 import { createToolExecutor, type ToolExecutor, type ToolExecutionResult } from "./tool-executor";
 import { DEFAULT_CONTEXT_LIMITS, contextCost, modelLimit, type ContextLimits } from "../types/context";
+import { combineAbortSignals } from "../types/cancellation";
+import { stringifyMemoryJson } from "../types/json";
 
 export interface AgentLoopConfig {
   model_adapter: ModelAdapter;
   bootstrap_prompt?: string;
+  bootstrap_actor_id?: string;
   tools: ToolDefinition[];
   tool_executor?: ToolExecutor;
   select_model_tool_names?: () => ReadonlySet<string>;
+  select_model_tools?: (tool: ToolDefinition) => boolean;
   allowed_tool_sources?: string[];
   context_limits?: ContextLimits;
   load_tools?: (signal?: AbortSignal, context?: Record<string, unknown>) =>
-    Promise<{ tools: ToolDefinition[]; tool_executor: ToolExecutor; select_model_tool_names?: () => ReadonlySet<string> }>;
+    Promise<{ tools: ToolDefinition[]; tool_executor: ToolExecutor; select_model_tool_names?: () => ReadonlySet<string>;
+      select_model_tools?: (tool: ToolDefinition) => boolean }>;
   verify_auth_context?: (context: unknown) => boolean;
   authorize_turn?: (context: unknown) => Promise<boolean>;
 }
@@ -45,6 +52,7 @@ export interface AgentLoopChatHandlerRequest {
 export interface AgentLoopChatHandler {
   readonly context_limits: ContextLimits;
   handle(request: AgentLoopChatHandlerRequest): AsyncGenerator<AgentLoopStreamEvent>;
+  cancel(request: AgentLoopCancelRequest): AgentLoopCancelResponse;
 }
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {
@@ -64,10 +72,11 @@ function copyToolDefinitions(tools: ToolDefinition[]): ToolDefinition[] {
 
 function copyMessages(messages: CanonicalMessage[]): CanonicalMessage[] {
   return messages.map((message) => {
+    const extensions = message.extensions ? { extensions: message.extensions } : {};
     if (message.role === "assistant") {
       return {
         role: "assistant",
-        content: message.content,
+        content: message.content, ...extensions,
         tool_calls: message.tool_calls
           ?.map((toolCall) => normalizeToolCall(toolCall))
           .filter((toolCall): toolCall is ToolCall => Boolean(toolCall))
@@ -77,14 +86,14 @@ function copyMessages(messages: CanonicalMessage[]): CanonicalMessage[] {
     if (message.role === "tool") {
       return {
         role: "tool",
-        content: message.content,
+        content: message.content, ...extensions,
         tool_call_id: message.tool_call_id
       };
     }
 
     return {
       role: message.role,
-      content: message.content
+      content: message.content, ...extensions
     };
   });
 }
@@ -104,7 +113,7 @@ function toModelRequest(
         }
       }
       if (content.length === 0) content.push({ type: "text", text: "" });
-      return { role: message.role, content };
+      return { role: message.role, content, ...(message.extensions ? { extensions: message.extensions } : {}) };
     }),
     ...(contextData ? { context_data: contextData } : {}),
     tools: tools.map((tool) => ({
@@ -166,13 +175,8 @@ function parseActorPermissionsHeader(value: string | undefined): string[] {
 }
 
 function sourceIdForToolName(name: string, tools: ToolDefinition[]): string {
-  const configured = tools.find((tool) => tool.name === name);
-  if (configured?.source && configured.source.trim().length > 0) {
-    return configured.source.trim();
-  }
-
-  const inferred = /^([a-z0-9]+)[_:-]/i.exec(name.trim())?.[1];
-  return inferred && inferred.length > 0 ? inferred : "internal";
+  const matches = tools.filter((tool) => tool.name === name);
+  return matches[0]?.source?.trim() || /^([a-z0-9]+)[_:-]/i.exec(name.trim())?.[1] || "internal";
 }
 
 function serializeToolOutput(value: unknown): string {
@@ -181,7 +185,7 @@ function serializeToolOutput(value: unknown): string {
   }
 
   try {
-    const serialized = JSON.stringify(value);
+    const serialized = stringifyMemoryJson(value);
     return typeof serialized === "string" ? serialized : String(value);
   } catch {
     return String(value);
@@ -232,7 +236,9 @@ export function createAgentLoop(config: AgentLoopConfig): AgentLoop {
         return;
       }
       const messages = copyMessages(request.messages ?? []);
-      const bootstrap = config.bootstrap_prompt?.trim() ?? "";
+      const actorId = asRecord(authContext?.actor)?.id;
+      const bootstrap = config.bootstrap_actor_id === undefined || config.bootstrap_actor_id === actorId
+        ? config.bootstrap_prompt?.trim() ?? "" : "";
       const ownerInstructions = { role: "system" as const, content: bootstrap };
       if (bootstrap) messages.unshift(ownerInstructions);
       const loadedSkills = new Map<string, string>();
@@ -249,7 +255,8 @@ export function createAgentLoop(config: AgentLoopConfig): AgentLoop {
       }
       const modelRequest = () => {
         const selectedNames = config.select_model_tool_names?.();
-        const selectedTools = selectedNames ? configuredTools.filter(tool => selectedNames.has(tool.name)) : configuredTools;
+        const selectedTools = config.select_model_tools ? configuredTools.filter(config.select_model_tools)
+          : selectedNames ? configuredTools.filter(tool => selectedNames.has(tool.name)) : configuredTools;
         return toModelRequest(messages, selectedTools, request.model, request.provider, contextData);
       };
       let nextModelRequest = modelRequest();
@@ -260,6 +267,7 @@ export function createAgentLoop(config: AgentLoopConfig): AgentLoop {
           yield createErrorEvent("auth_error", "The turn could not be authorized.");
           return;
         }
+        if (signal?.aborted) break;
         if (contextCost(nextModelRequest.messages, nextModelRequest.tools, nextModelRequest.context_data) > limit) {
           yield createErrorEvent("context_overflow", "Selected model context window exceeded.");
           return;
@@ -290,26 +298,30 @@ export function createAgentLoop(config: AgentLoopConfig): AgentLoop {
               const data = asRecord(chunk.delta) ?? {};
               const text = toStringValue(data.content) || toStringValue(data.text);
               assistantText += text;
+              yield { event: "text-delta", data: { content: text } };
+              continue;
             }
 
             if (chunk.type === "tool-call") {
               const data = asRecord(chunk.delta) ?? {};
-              const call = normalizeToolCall({ id: data.id, name: data.name, arguments: data.arguments,
+              const call = normalizeToolCall({ id: data.id, source_id: data.source_id, name: data.name, arguments: data.arguments,
                 invalid_arguments: data.invalid_arguments });
               if (!call?.id.trim() || calls.has(call.id)) {
                 yield createErrorEvent("provider_error", "The model returned a missing or repeated tool call identity.");
                 return;
               }
-              call.source_id = sourceIdForToolName(call.name, configuredTools);
+              if (!call.source_id && configuredTools.filter(tool => tool.name === call.name).length > 1) {
+                yield createErrorEvent("provider_error", "The model returned an ambiguous tool without a source identity.");
+                return;
+              }
+              call.source_id ??= sourceIdForToolName(call.name, configuredTools);
               calls.set(call.id, call);
               yield { event: "tool-call", data: { ...call } };
               continue;
             }
 
-            const mapped = toStreamEventFromModelChunk(chunk);
-            if (mapped && mapped.event !== "done") {
-              yield mapped;
-            }
+            yield createErrorEvent("provider_error", "The model returned an unsupported completion event.");
+            return;
           }
         } catch (error) {
           if (signal?.aborted) break;
@@ -400,23 +412,29 @@ export function createAgentLoop(config: AgentLoopConfig): AgentLoop {
 
           if (!result?.ok) {
             const failure = result?.failure_code ?? "execution_failed";
+            const value = { error: failure };
+            const errorCode = failure === "auth_unavailable" ? failure
+              : ["unauthorized", "approval_denied", "scope_violation"].includes(failure) ? "not_permitted" : "tool_error";
             messages.push({ role: "tool", tool_call_id: toolCallId,
-              content: [{ type: "tool_result", tool_call_id: toolCallId, result: { error: failure }, is_error: true }] });
+              content: [{ type: "tool_result", tool_call_id: toolCallId, result: value, is_error: true }] });
             yield {
               event: "tool-result",
-              data: { id: toolCallId, source_id: call.source_id, name: toolName, error: failure, ...approvalFields }
+              tool_result_value: value,
+              data: { id: toolCallId, source_id: call.source_id, name: toolName, error: failure, error_code: errorCode, ...approvalFields }
             };
             continue;
           }
 
+          const value = result.output ?? null;
           messages.push({
             role: "tool",
             tool_call_id: toolCallId,
-            content: [{ type: "tool_result", tool_call_id: toolCallId, result: result.output ?? null }]
+            content: [{ type: "tool_result", tool_call_id: toolCallId, result: value }]
           });
 
           yield {
             event: "tool-result",
+            tool_result_value: value,
             data: {
               id: toolCallId,
               source_id: call.source_id,
@@ -437,60 +455,77 @@ export function createAgentLoop(config: AgentLoopConfig): AgentLoop {
 }
 
 export function createAgentLoopChatHandler(config: AgentLoopConfig): AgentLoopChatHandler {
-  return {
-    context_limits: config.context_limits ?? config.model_adapter.context_limits ?? DEFAULT_CONTEXT_LIMITS,
-    async *handle(request: AgentLoopChatHandlerRequest): AsyncGenerator<AgentLoopStreamEvent> {
-      const method = typeof request?.method === "string" ? request.method.toUpperCase() : "";
-      if (method !== "POST" || request?.path !== "/agent-loop/chat") {
-        yield createErrorEvent("provider_error", "Invalid Agent Loop chat endpoint request.");
-        return;
-      }
+  const active = new Map<string, AbortController>();
+  const finished = new Set<string>();
 
-      if (!hasActorHeaders(request.headers)) {
-        yield createErrorEvent("provider_error", "Missing required Agent Loop actor headers.");
-        return;
-      }
+  async function* chat(request: AgentLoopChatHandlerRequest): AsyncGenerator<AgentLoopStreamEvent> {
+    const method = typeof request?.method === "string" ? request.method.toUpperCase() : "";
+    if (method !== "POST" || request?.path !== "/agent-loop/chat") {
+      yield createErrorEvent("provider_error", "Invalid Agent Loop chat endpoint request.");
+      return;
+    }
 
-      if (!request?.body || !Array.isArray(request.body.messages) || !hasCorrelationId(request.body)) {
-        yield createErrorEvent("provider_error", "Invalid Agent Loop chat request payload.");
-        return;
-      }
+    if (!config.verify_auth_context && !hasActorHeaders(request.headers)) {
+      yield createErrorEvent("provider_error", "Missing required Agent Loop actor headers.");
+      return;
+    }
 
-      const actorId = readHeaderValue(request.headers, "X-Actor-ID");
-      const actorPermissions = readHeaderValue(request.headers, "X-Actor-Permissions");
-      const authContext = asRecord(request.body.auth_context);
-      const actor = asRecord(authContext?.actor);
-      const expiresAt = authContext?.expires_at;
-      if (
-        typeof request.body.model !== "string" || request.body.model.trim().length === 0 ||
-        typeof request.body.provider !== "string" || request.body.provider.trim().length === 0 ||
-        actor?.id !== actorId || authContext?.correlation_id !== request.body.metadata.correlation_id ||
-        (expiresAt !== undefined && !(typeof expiresAt === "string" && Date.parse(expiresAt) > Date.now())) ||
-        (config.verify_auth_context && !config.verify_auth_context(authContext))
-      ) {
-        yield createErrorEvent("provider_error", "Invalid model or authenticated actor context.");
-        return;
-      }
-      const bodyWithActorMetadata: AgentLoopChatRequest = {
-        ...request.body,
-        metadata: {
-          ...request.body.metadata,
-          ...(actorId ? { actor_id: actorId } : {}),
-          actor_permissions: parseActorPermissionsHeader(actorPermissions)
-        }
-      };
+    if (!request?.body || !Array.isArray(request.body.messages) || !hasCorrelationId(request.body)) {
+      yield createErrorEvent("provider_error", "Invalid Agent Loop chat request payload.");
+      return;
+    }
 
+    const authContext = asRecord(request.body.auth_context);
+    const actor = asRecord(authContext?.actor);
+    const actorId = typeof actor?.id === "string" ? actor.id : "";
+    const actorHeader = readHeaderValue(request.headers, "X-Actor-ID");
+    const actorPermissions = readHeaderValue(request.headers, "X-Actor-Permissions");
+    const expiresAt = authContext?.expires_at;
+    if (
+      typeof request.body.model !== "string" || request.body.model.trim().length === 0 ||
+      typeof request.body.provider !== "string" || request.body.provider.trim().length === 0
+    ) {
+      yield createErrorEvent("provider_error", "Invalid model or provider.");
+      return;
+    }
+    const correlationId = request.body.metadata.correlation_id;
+    if (
+      !actorId.trim() || (actorHeader !== undefined && actorId !== actorHeader) || authContext?.correlation_id !== correlationId ||
+      (expiresAt !== undefined && !(typeof expiresAt === "string" && Date.parse(expiresAt) > Date.now())) ||
+      (config.verify_auth_context && !config.verify_auth_context(authContext))
+    ) {
+      yield createErrorEvent("auth_error", "Invalid authenticated actor context.");
+      return;
+    }
+    if (active.has(correlationId) || finished.has(correlationId)) {
+      yield createErrorEvent("auth_error", "This request identity was already used.");
+      return;
+    }
+    const { correlation_id, conversation_id, trigger, client_context } = request.body.metadata;
+    const bodyWithActorMetadata: AgentLoopChatRequest = {
+      ...request.body,
+      metadata: {
+        correlation_id, conversation_id, trigger, client_context, actor_id: actorId,
+        ...(!config.verify_auth_context ? { actor_permissions: parseActorPermissionsHeader(actorPermissions) } : {})
+      }
+    };
+
+    const controller = new AbortController();
+    const signal = request.signal ? combineAbortSignals([request.signal, controller.signal]) : controller.signal;
+    active.set(correlationId, controller);
+    try {
       let loop: AgentLoop;
       try {
-        request.signal?.throwIfAborted();
+        signal.throwIfAborted();
         if (config.authorize_turn && !await config.authorize_turn(authContext)) {
           yield createErrorEvent("auth_error", "The turn could not be authorized.");
           return;
         }
-        const loaded = config.load_tools ? await config.load_tools(request.signal, authContext) : undefined;
+        signal.throwIfAborted();
+        const loaded = config.load_tools ? await config.load_tools(signal, authContext) : undefined;
         loop = createAgentLoop(loaded ? { ...config, ...loaded } : config);
       } catch (error) {
-        if (request.signal?.aborted) {
+        if (signal.aborted) {
           yield createErrorEvent("auth_error", "The active turn was cancelled.");
           return;
         }
@@ -498,13 +533,54 @@ export function createAgentLoopChatHandler(config: AgentLoopConfig): AgentLoopCh
           category: "agent-loop",
           action: "tool_source_discovery_error",
           outcome: "failure",
-          correlation_id: bodyWithActorMetadata.metadata.correlation_id,
+          correlation_id: correlationId,
           diagnostics: toErrorDiagnostics(error)
         });
         yield createErrorEvent("tool_error", "Configured tool source is unavailable.");
         return;
       }
-      yield* loop.run(bodyWithActorMetadata, request.signal);
+      yield* loop.run(bodyWithActorMetadata, signal);
+    } finally {
+      active.delete(correlationId);
+      finished.add(correlationId);
+      if (finished.size > 4096) {
+        const oldest = finished.values().next().value;
+        if (oldest !== undefined) finished.delete(oldest);
+      }
+    }
+  }
+
+  return {
+    context_limits: config.context_limits ?? config.model_adapter.context_limits ?? DEFAULT_CONTEXT_LIMITS,
+    async *handle(request) {
+      const events = chat(request);
+      for await (const { event, data, ...metadata } of events) {
+        const terminal = event === "error" || event === "done";
+        if (terminal) await events.return(undefined);
+        yield { ...metadata, event, data: { ...data, _event_type: event,
+          ...(event === "error" && hasCorrelationId(request?.body)
+            ? { correlation_id: request.body.metadata.correlation_id } : {}) } };
+        if (terminal) return;
+      }
+    },
+    cancel(request) {
+      const body = asRecord(request?.body);
+      const id = body?.correlation_id;
+      const reason = body?.reason;
+      if (request?.method !== "POST" || request.path !== "/agent-loop/cancel" || typeof id !== "string" || !id.trim() ||
+          !body || Object.keys(body).length !== 2 ||
+          (reason !== "auth_revoked" && reason !== "client_cancelled" && reason !== "system_shutdown")) {
+        return { status: 400, body: { code: "invalid_request", message: "Invalid Agent Loop cancellation request." } };
+      }
+      const controller = active.get(id);
+      if (controller && !controller.signal.aborted) {
+        controller.abort(reason);
+        emitAuditLog({ category: "loop", action: "cancel_requested", outcome: "cancelled",
+          correlation_id: id, details: { reason } });
+      }
+      return { status: 202, body: {
+        correlation_id: id, status: controller ? "accepted" : finished.has(id) ? "already_finished" : "not_found"
+      } };
     }
   };
 }

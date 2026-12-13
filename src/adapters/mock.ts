@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { stringifyMemoryJson } from "../types/json";
 import {
   type CanonicalMessage,
   type ModelAdapter,
@@ -21,7 +22,7 @@ function textFromMessage(message: CanonicalMessage | ModelMessage | undefined): 
   if (typeof message.content === "string") return message.content.trim();
   return message.content.flatMap((part) => {
     if (part.type === "text") return [part.text];
-    if (part.type === "tool_result") return [JSON.stringify(part.result) ?? ""];
+    if (part.type === "tool_result") return [stringifyMemoryJson(part.result) ?? ""];
     return [];
   }).join("\n").trim();
 }
@@ -113,7 +114,8 @@ export function createMockAdapter(config: MockAdapterConfig = {}): ModelAdapter 
       if (shouldEmitToolCall(request, toolCallTriggers)) {
         const text = textFromMessage(request.messages[request.messages.length - 1]).toLowerCase();
         const tools = request.tools.map(normalizeToolDefinition);
-        const selectedTool = tools.find((tool) => tool && text.includes(tool.name.toLowerCase())) ?? tools[0];
+        const selectedTool = tools.find(tool => tool?.source && text.includes(`${tool.source}__${tool.name}`.toLowerCase()))
+          ?? tools.find(tool => tool && text.includes(tool.name.toLowerCase())) ?? tools[0];
         yield {
           type: "tool-call",
           delta: {
