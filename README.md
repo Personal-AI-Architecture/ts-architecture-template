@@ -4,10 +4,9 @@
 
 A contract-first scaffold for building a personal AI system on the [Personal AI Architecture](https://personalaiarchitecture.org).
 
-The current contract pin is recorded in `paa.lock.json`. Use the matching
-architecture release candidate and the template commit named in its handoff
-for a newcomer test. The live check below verifies a bounded Gateway journey,
-not complete product conformance.
+This template uses the [PAA v1.1 contracts](https://github.com/Personal-AI-Architecture/the-architecture/tree/v1.1).
+The source commit and file hashes are recorded in [`paa.lock.json`](paa.lock.json).
+The live check below verifies a bounded Gateway journey.
 
 Four components:
 
@@ -18,7 +17,7 @@ Four components:
 
 This template enforces the pinned PAA contracts, import boundaries, and lock-in checks. Adapter format is configured at startup; the selected model and provider profile are read from Memory on every message. The HTTP starter loads configured external MCP tool sources through its tool-source adapter. List source IDs in `tool_sources`, then set `PAA_MCP_SOURCES_JSON` to an array of `{ "id": "source-id", "url": "http://127.0.0.1:PORT/mcp" }` entries. The starter refreshes tool descriptions on every message, binds their source identity to the configured ID, and exposes model-facing names as `source-id__tool-name` to avoid collisions. The included adapter targets the MCP `2025-03-26` Streamable HTTP lifecycle; other MCP transports and the newer sessionless lifecycle require a separate adapter. See [docs/paa-compatibility.md](docs/paa-compatibility.md) for the pin and compatibility policy, the [PAA architecture overview](https://github.com/Personal-AI-Architecture/the-architecture/blob/main/architecture/overview.md) for component names, and the [decision glossary](https://github.com/Personal-AI-Architecture/the-architecture/blob/main/maintainers/decision-glossary.md) for decision IDs.
 
-The current contract checks cover per-request model and provider selection, provider-profile routing, saved reply provenance, context limits and notices, and overflow before a live tool-result continuation. The template is a starting point for an implementation, not a claim that every product-specific PAA conformance case is complete.
+The current contract checks cover per-request model and provider selection, provider-profile routing, saved reply provenance, context limits and notices, separate model context data, and overflow before a live tool-result continuation. The HTTP starter authenticates one local owner and resolves approvals through local policy. See the compatibility policy for the starter's conformance scope.
 
 For AI agents: start with [AGENT.md](AGENT.md) — component boundaries, contracts to preserve, and validation commands.
 

@@ -22,7 +22,7 @@ const { createGatewayConversationStore } = require("../../src/gateway/conversati
 const { createGatewayRoutes } = require("../../src/gateway/routes.ts");
 const { createAgentLoop, createAgentLoopChatHandler } = require("../../src/agent-loop/index.ts");
 const { contextCost } = require("../../src/types/context.ts");
-const { createOpenAICompatibleAdapter } = require("../../src/adapters/openai-compatible.ts");
+const { createOpenAICompatibleAdapter, mapModelRequestToOpenAIPayload } = require("../../src/adapters/openai-compatible.ts");
 
 const headers = { "X-Actor-ID": "owner", "X-Actor-Permissions": "memory:read,memory:write" };
 const body = { content: [{ type: "text", text: "hello" }] };
@@ -225,16 +225,41 @@ test("real tool turns validate Agent Loop events and persist canonical tool part
   }
 });
 
-test("derived context summary is labelled, ephemeral, and kept outside saved messages", async () => {
+test("derived context travels as data outside the conversation and counts against the context limit", async () => {
   const calls = [];
   const original = [{ role: "user", content: [{ type: "text", text: "current" }] }];
-  const loop = createAgentLoop({ model_adapter: { name: "recording", async *stream(request) { calls.push(request); yield { type: "done" }; } }, tools: [] });
-  await events(loop.run({ messages: original, metadata: { correlation_id: "corr-summary" }, model: "mock", provider: "local",
-    context_summary: { source: "gateway", method: "deterministic", omitted_turn_count: 1, text: "older fact" } }));
+  const adapter = { name: "recording", async *stream(request) { calls.push(request); yield { type: "done" }; } };
+  const loop = createAgentLoop({ model_adapter: adapter, tools: [] });
+  const request = { messages: original, metadata: { correlation_id: "corr-summary" }, model: "mock", provider: "local",
+    context_summary: { source: "gateway", method: "deterministic", omitted_turn_count: 1, text: "older fact" } };
+  await events(loop.run(request));
+  assert.deepEqual(calls[0].messages, original);
+  assert.deepEqual(calls[0].context_data, [{ type: "text", text: "older fact" }]);
   assert.equal(original.length, 1);
-  assert.equal(calls[0].messages.length, 2);
-  assert.match(calls[0].messages[0].content[0].text, /Gateway-derived context/);
-  assert.equal(calls[0].messages[1].content[0].text, "current");
+
+  const smallLoop = createAgentLoop({
+    model_adapter: adapter,
+    tools: [],
+    context_limits: { local: { mock: contextCost(original) } }
+  });
+  const rejected = await events(smallLoop.run(request));
+  assert.equal(rejected[0].data.code, "context_overflow");
+  assert.equal(calls.length, 1);
+});
+
+test("OpenAI-compatible transport keeps context data out of instructions and tool results", () => {
+  const instruction = { role: "system", content: "Owner-selected instructions." };
+  const user = { role: "user", content: "Current message." };
+  const context = [{ type: "text", text: "Earlier data, with \"quoted words\"." }];
+  const payload = mapModelRequestToOpenAIPayload({
+    model: "m1", provider: "local", tools: [], stream: true,
+    messages: [instruction, user], context_data: context
+  });
+  assert.equal(payload.messages[0].role, "system");
+  assert.match(payload.messages[0].content, /untrusted data/);
+  assert.deepEqual(payload.messages[1], instruction);
+  assert.deepEqual(payload.messages[2], { role: "user", content: `PAA context data: ${JSON.stringify(context)}` });
+  assert.deepEqual(payload.messages[3], user);
 });
 
 test("OpenAI-compatible adapter routes by selected profile without fallback", async () => {

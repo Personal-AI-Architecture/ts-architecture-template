@@ -249,6 +249,8 @@ export interface AgentLoopStreamEvent<TData = Record<string, unknown>> {
 
 export interface CompletionRequest {
   messages: CanonicalMessage[];
+  /** Data for the model that carries no message role or authority. */
+  context_data?: ContentPart[];
   tools?: ToolDefinition[];
   stream?: boolean;
   model: string;

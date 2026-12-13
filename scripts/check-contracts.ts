@@ -50,6 +50,7 @@ function requireJson(relativePath, requiredKeys, errors) {
 
 function checkGatewayApi(source, errors) {
   for (const pathName of [
+    "/approvals/{request_id}/decision",
     "/conversations/messages",
     "/conversations",
     "/conversations/{id}",
@@ -78,6 +79,7 @@ function checkGatewayAgentLoop(source, errors) {
 function checkModelApi(source, errors) {
   requireText(source, /^  \/completions:\s*$/m, "Model API path /completions", errors);
   requireText(source, /^    CompletionRequest:\s*$/m, "CompletionRequest schema", errors);
+  requireText(source, /^        context_data:\s*$/m, "Model API context_data field", errors);
   requireText(source, /^    CompletionStream:\s*$/m, "CompletionStream schema", errors);
   if (/^  \/model\/chat\/completions:/m.test(source)) {
     errors.push("Model API must not promote provider-native /chat/completions into the PAA contract.");

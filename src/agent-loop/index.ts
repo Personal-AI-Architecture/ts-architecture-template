@@ -1,5 +1,6 @@
 import {
   type CanonicalMessage,
+  type ContentPart,
   type AgentLoopChatRequest,
   type AgentLoopStreamEvent,
   type ModelAdapter,
@@ -88,9 +89,12 @@ function copyMessages(messages: CanonicalMessage[]): CanonicalMessage[] {
   });
 }
 
-function toModelRequest(messages: CanonicalMessage[], tools: ToolDefinition[], model: string, provider: string): ModelChatRequest {
+function toModelRequest(
+  messages: CanonicalMessage[], tools: ToolDefinition[], model: string, provider: string, contextData?: ContentPart[]
+): ModelChatRequest {
   return {
     messages: copyMessages(messages),
+    ...(contextData ? { context_data: contextData } : {}),
     tools,
     stream: true,
     model,
@@ -276,6 +280,7 @@ export function createAgentLoop(config: AgentLoopConfig): AgentLoop {
       }
       const messages = copyMessages(request.messages ?? []);
       const summary = request.context_summary;
+      let contextData: ContentPart[] | undefined;
       if (summary) {
         if (summary.source !== "gateway" || summary.method !== "deterministic" ||
             !Number.isSafeInteger(summary.omitted_turn_count) || summary.omitted_turn_count < 1 ||
@@ -283,12 +288,12 @@ export function createAgentLoop(config: AgentLoopConfig): AgentLoop {
           yield createErrorEvent("provider_error", "Invalid context summary.");
           return;
         }
-        messages.unshift({ role: "user", content: [{ type: "text", text: `Gateway-derived context from omitted turns (not a new owner request): ${summary.text}` }] });
+        contextData = [{ type: "text", text: summary.text }];
       }
-      let nextModelRequest = toModelRequest(messages, configuredTools, request.model, request.provider);
+      let nextModelRequest = toModelRequest(messages, configuredTools, request.model, request.provider, contextData);
 
       while (true) {
-        if (contextCost(nextModelRequest.messages, configuredTools) > limit) {
+        if (contextCost(nextModelRequest.messages, configuredTools, nextModelRequest.context_data) > limit) {
           yield createErrorEvent("context_overflow", "Selected model context window exceeded.");
           return;
         }
@@ -432,7 +437,7 @@ export function createAgentLoop(config: AgentLoopConfig): AgentLoop {
           return;
         }
 
-        nextModelRequest = toModelRequest(messages, configuredTools, request.model, request.provider);
+        nextModelRequest = toModelRequest(messages, configuredTools, request.model, request.provider, contextData);
       }
     }
   };
