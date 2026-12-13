@@ -95,7 +95,8 @@ export interface GatewayConversationStore {
     conversationId: string | undefined,
     content: ContentPart[],
     metadata?: Record<string, unknown>,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    reserveNew?: (conversationId: string) => void
   ): Promise<AppendConversationMessageResult & { incomplete_turns: ReadonlySet<number> }>;
   finishTurn(
     conversationId: string,
@@ -377,10 +378,11 @@ export function createGatewayConversationStore(config: ConversationStoreConfig):
       return [...record.value.messages];
     },
 
-    async startTurn(conversationId, content, clientMetadata, signal) {
+    async startTurn(conversationId, content, clientMetadata, signal, reserveNew) {
       const existing = conversationId ? await readConversation(conversationId) : null;
       if (conversationId && !existing) throw new GatewayConversationNotFoundError();
       const id = conversationId ?? createConversationId();
+      if (!conversationId) reserveNew?.(id);
       const userMessage = createUserOrAssistantMessage("user", content);
       const [entry] = indexMessages([userMessage]);
       entry.turn = { status: "pending" };
