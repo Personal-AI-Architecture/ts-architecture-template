@@ -166,7 +166,7 @@ async function runMessageStreamPersistenceExportChecks() {
     assert.equal(detailResponse.body.messages[1].role, "assistant");
 
     const exported = await memory.export();
-    assert.equal(exported.memory_root, memoryRoot);
+    assert.equal(exported.memory_root, await fsp.realpath(memoryRoot));
     assert.equal(Array.isArray(exported.entries), true);
     assert.equal(Array.isArray(exported.conversations), true);
     assert.equal(Array.isArray(exported.history), true);

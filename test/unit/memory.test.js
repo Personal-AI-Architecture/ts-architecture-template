@@ -95,7 +95,7 @@ test("conversation helpers and export surface are available", async () => {
     assert.equal(conversation.value.messages.length, 2);
 
     const exported = await tools.export();
-    assert.equal(exported.memory_root, memoryRoot);
+    assert.equal(exported.memory_root, await fsp.realpath(memoryRoot));
     assert.ok(exported.entries.some((record) => record.key === "notes/welcome"));
     assert.ok(
       exported.conversations.some((record) => record.key === "conversations/conv-1")
@@ -325,5 +325,65 @@ test("Python conversion preserves the original revision and reports unsupported 
     assert.match(JSON.stringify((await destination.export()).unapplied_import), /unsupported shape/);
     await destination.purge("conversations/future");
     assert.doesNotMatch(JSON.stringify(await destination.export()), /unsupported shape/);
+  });
+});
+
+test("portable exchange keeps exact numbers and media from nested archived messages", async () => {
+  await withTempMemoryRoot(async root => {
+    const { parseMemoryJson, stringifyMemoryJson } = require("../../src/types/json.ts");
+    const content = parseMemoryJson('{"exact":9223372036854775807,"decimal":0.123456789123456789,"\\u0000paa-number0":"\\u0000paa-number0"}');
+    const timestamp = "2026-12-13T14:00:00.246813579+00:00";
+    const revision = "b2e7ec00bbe948facbeaad65fd901d36";
+    const image = { type: "image", url: "https://fixture.invalid/owner.png", name: "owner.png",
+      mime_type: "image/png", extensions: content };
+    const source = {
+      format: "paa-memory/1",
+      record_versions: { "doc.json": [{ path: "doc.json", revision, modified_at: timestamp, deleted: false, value: content }] },
+      conversation_records: { example: { id: "example", created_at: timestamp, updated_at: timestamp,
+        messages: [{ id: "msg-1", created_at: timestamp, message: { role: "user", content: [image] },
+          model: null, provider: null, metadata: content, turn: { status: "completed" } }] } }
+    };
+    const destination = path.join(root, "target");
+    assert.deepEqual(await importMemoryData(source, destination), []);
+    const memory = await createMemoryTools({ memory_root: destination, approvals: { mode: "disabled" } });
+    assert.deepEqual((await memory.read("doc.json")).value, content);
+    const archive = await memory.export();
+    assert.match(stringifyMemoryJson(archive), /"exact":9223372036854775807/);
+    assert.match(stringifyMemoryJson(archive), /"decimal":0\.123456789123456789/);
+    assert.equal(archive.record_versions["doc.json"][0].revision, revision);
+    const [conversation] = archive.conversation_records;
+    assert.deepEqual(conversation.messages[0].content[0], image);
+    assert.deepEqual(conversation.message_details[0].metadata, content);
+    assert.deepEqual(conversation.message_details[0].extensions["paa.turn"], { status: "completed" });
+  });
+});
+
+test("current purge ledger is applied to prior exported history and managed tool copies before publication", async () => {
+  await withTempMemoryRoot(async root => {
+    const config = { approvals: { mode: "disabled" } };
+    const memory = await createMemoryTools({ memory_root: path.join(root, "source"), ...config });
+    const selected = await memory.write("owner/private", "selected fixture");
+    const related = [
+      { role: "assistant", content: [{ type: "tool_call", id: "read-one", name: "memory_read", source_id: "memory",
+        arguments: { path: selected.key } }] },
+      { role: "tool", tool_call_id: "read-one", content: [{ type: "tool_result", tool_call_id: "read-one", result: selected }] }
+    ];
+    await memory.saveConversation("copy", related);
+    await memory.appendConversationMessage("copy", { role: "user", content: "control fixture" });
+    await memory.saveConversation("selected", [{ role: "user", content: "selected conversation fixture" }]);
+    const backup = await memory.export();
+    await memory.purge(selected.key);
+    await memory.purge("conversations/selected");
+    const current = await memory.export();
+    const stage = path.join(root, "restored");
+    await assert.rejects(importMemoryData(backup, stage, {}), /purge ledger is missing/);
+    await importMemoryData(backup, stage, current);
+    const restored = await createMemoryTools({ memory_root: stage, ...config });
+    for (const live of [memory, restored]) {
+      const archive = await live.export();
+      assert.doesNotMatch(JSON.stringify(archive), /selected (fixture|conversation fixture)/);
+      assert.match(JSON.stringify(archive), /control fixture/);
+      assert.deepEqual((await live.getConversation("copy")).value.messages[1].content[0].result, { purged: true });
+    }
   });
 });

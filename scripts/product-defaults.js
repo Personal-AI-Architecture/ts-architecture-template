@@ -1,6 +1,8 @@
 #!/usr/bin/env node
 const { createHash, randomUUID } = require('node:crypto');
 const { readFile } = require('node:fs/promises');
+require('./ts-require.js').installTypeScriptRequire();
+const { isExactJsonNumber, parseMemoryJson, stringifyMemoryJson } = require('../src/types/json.ts');
 
 const STATE_KEY = 'product-defaults';
 const VERSION = 1;
@@ -15,12 +17,14 @@ function recordRevision(record) {
   return record?.revision ?? record?.updated_at ?? null;
 }
 
+function sortedRecord(value) {
+  if (Array.isArray(value)) return value.map(sortedRecord);
+  if (!value || typeof value !== 'object' || isExactJsonNumber(value)) return value;
+  return Object.fromEntries(Object.keys(value).sort().map(key => [key, sortedRecord(value[key])]));
+}
+
 function digest(value) {
-  const serialized = JSON.stringify(value, (_key, item) => {
-    if (!item || typeof item !== 'object' || Array.isArray(item)) return item;
-    return Object.fromEntries(Object.entries(item).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0));
-  });
-  return createHash('sha256').update(serialized).digest('hex');
+  return createHash('sha256').update(stringifyMemoryJson(sortedRecord(value))).digest('hex');
 }
 
 function isRecord(value) {
@@ -171,8 +175,7 @@ async function main() {
   if (args.length || !validCommand) {
     throw new Error('Usage: node scripts/product-defaults.js apply <manifest.json> or node scripts/product-defaults.js remove');
   }
-  const manifest = file ? validateManifest(JSON.parse(await readFile(file, 'utf8'))) : null;
-  require('./ts-require.js').installTypeScriptRequire();
+  const manifest = file ? validateManifest(parseMemoryJson(await readFile(file, 'utf8'))) : null;
   const { loadStarterRuntime } = require('./starter-runtime.js');
   const { createMemoryTools } = require('../src/memory/tools.ts');
   const { withMemoryLock } = require('../src/memory/lock.ts');

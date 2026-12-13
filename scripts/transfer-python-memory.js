@@ -3,10 +3,11 @@ const fs = require('node:fs/promises');
 const { dirname, join, resolve } = require('node:path');
 require('./ts-require.js').installTypeScriptRequire();
 const { fromPythonTemplate, toPythonTemplate } = require('../src/memory/python-template.ts');
+const { parseMemoryJson, stringifyMemoryJson } = require('../src/types/json.ts');
 const { importMemoryData } = require('../src/memory/portable-memory.ts');
 
 async function readJson(file) {
-  return JSON.parse(await fs.readFile(file, 'utf8'));
+  return parseMemoryJson(await fs.readFile(file, 'utf8'));
 }
 
 async function main() {
@@ -26,7 +27,7 @@ async function main() {
     }
     const stage = await fs.mkdtemp(join(dirname(target), '.paa-python-transfer-'));
     try {
-      const write = (name, value) => fs.writeFile(join(stage, name), JSON.stringify(value, null, 2) + '\n',
+      const write = (name, value) => fs.writeFile(join(stage, name), stringifyMemoryJson(value, 2) + '\n',
         { flag: 'wx', mode: 0o600 });
       await write('continuity.json', archive);
       await write('conversations.json', { conversations: projection.conversations });

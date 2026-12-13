@@ -1,3 +1,4 @@
+import { parseMemoryJson, stringifyMemoryJson } from "../types/json";
 declare const require: (id: string) => any;
 
 const fs = require("fs").promises as {
@@ -27,7 +28,10 @@ import {
 import { emitAuditLog } from "../types/audit";
 import { toErrorDiagnostics } from "../types/safety";
 import { exportMemoryData, type MemoryExportPayload } from "./export";
-import { purgeUnappliedRecord } from "./portable-memory";
+import { purgeUnappliedRecord, scrubHistory, scrubRecord } from "./portable-memory";
+import {
+  createPurgeFilter, pathFingerprint, portableRevision, PURGE_LEDGER_FILE, readLedgerDocument, readPurgeLedger
+} from "./purge-ledger";
 import {
   assertNoPendingMemoryOperation,
   commitMemoryHistoryRecord,
@@ -169,7 +173,7 @@ function isMemoryRecord(value: unknown): value is MemoryRecord<unknown> {
   }
   const candidate = value as MemoryRecord<unknown>;
   return (
-    typeof candidate.key === "string" &&
+    typeof candidate.key === "string" && Object.prototype.hasOwnProperty.call(candidate, "value") &&
     typeof candidate.created_at === "string" &&
     typeof candidate.updated_at === "string"
   );
@@ -185,8 +189,8 @@ async function readStoredRecord(recordsDir: string, key: string): Promise<Memory
   const filePath = path.join(recordsDir, encodedFileName(key));
   try {
     const raw = await fs.readFile(filePath, "utf8");
-    const parsed = JSON.parse(raw) as unknown;
-    if (!isMemoryRecord(parsed)) throw new Error(`Invalid Memory record: ${key}`);
+    const parsed = parseMemoryJson(raw) as unknown;
+    if (!isMemoryRecord(parsed) || parsed.key !== key) throw new Error(`Invalid Memory record: ${key}`);
     return parsed;
   } catch (error) {
     if ((error as { code?: string }).code === "ENOENT") return null;
@@ -196,7 +200,7 @@ async function readStoredRecord(recordsDir: string, key: string): Promise<Memory
 
 async function writeStoredRecord(recordsDir: string, record: MemoryRecord): Promise<void> {
   const filePath = path.join(recordsDir, encodedFileName(record.key));
-  await replaceMemoryFile(filePath, `${JSON.stringify(record, null, 2)}\n`);
+  await replaceMemoryFile(filePath, `${stringifyMemoryJson(record, 2)}\n`);
 }
 
 async function deleteStoredRecord(recordsDir: string, key: string): Promise<void> {
@@ -211,13 +215,20 @@ async function readAllRecords(recordsDir: string): Promise<MemoryRecord<unknown>
   for (const fileName of files) {
     const fullPath = path.join(recordsDir, fileName);
     const raw = await fs.readFile(fullPath, "utf8");
-    const parsed = JSON.parse(raw) as unknown;
-    if (isMemoryRecord(parsed)) {
-      records.push(parsed);
+    const parsed = parseMemoryJson(raw) as unknown;
+    if (!isMemoryRecord(parsed) || encodedFileName(parsed.key) !== fileName) {
+      throw new Error("Invalid Memory record filename or contents.");
     }
+    records.push(parsed);
   }
 
   return records;
+}
+
+function copyRecordValue<T>(value: T): T {
+  const serialized = stringifyMemoryJson(value);
+  if (serialized === undefined) throw new Error("A Memory value must be JSON-serializable.");
+  return parseMemoryJson(serialized) as T;
 }
 
 function serializeForSearch(value: unknown): string {
@@ -225,7 +236,7 @@ function serializeForSearch(value: unknown): string {
     return value;
   }
   try {
-    return JSON.stringify(value) ?? "";
+    return stringifyMemoryJson(value) ?? "";
   } catch {
     return "";
   }
@@ -337,15 +348,34 @@ export async function createMemoryTools(config: MemoryToolsConfig): Promise<Memo
   }
 
   async function completePurge(handle: MemoryHistoryHandle, key: string): Promise<boolean> {
+    const records = await readAllRecords(recordsDir);
+    const history = await readMemoryHistory(handle);
+    const revisions = history.filter(event => event.key === key).map(event => portableRevision(event.id));
+    for (const record of records) {
+      if (record.key === key && record.revision) revisions.push(portableRevision(record.revision));
+    }
+    const conversationId = key.startsWith(CONVERSATION_PREFIX) ? key.slice(CONVERSATION_PREFIX.length) : undefined;
+    const ledgers = readLedgerDocument(await readPurgeLedger(handle.directory), {
+      purge_ledger: revisions,
+      conversation_purge_ledger: conversationId && /^[a-zA-Z0-9._~-]{1,512}$/.test(conversationId) &&
+        conversationId !== "." && conversationId !== ".." ? [conversationId] : [],
+      purged_path_fingerprints: [pathFingerprint(key)]
+    });
+    await replaceMemoryFile(path.join(handle.directory, PURGE_LEDGER_FILE), stringifyMemoryJson(ledgers));
+    const filter = createPurgeFilter(ledgers);
     await deleteStoredRecord(recordsDir, key);
-    const prefix = `${encodedFileName(key)}.`;
+    for (const record of records) {
+      if (record.key === key) continue;
+      const scrubbed = scrubRecord(record, filter);
+      if (!isDeepStrictEqual(scrubbed, record)) await writeStoredRecord(recordsDir, scrubbed);
+    }
     for (const file of await fs.readdir(recordsDir)) {
-      if (file.startsWith(prefix) && file.endsWith(".tmp")) {
+      if (/\.json\.[a-f0-9-]{36}\.tmp$/.test(file)) {
         await fs.rm(path.join(recordsDir, file), { force: true });
       }
     }
-    const removedUnapplied = await purgeUnappliedRecord(root, key);
-    await finishMemoryPurge(handle, key);
+    const removedUnapplied = await purgeUnappliedRecord(root, key, ledgers);
+    await finishMemoryPurge(handle, scrubHistory(history, filter, key));
     return removedUnapplied;
   }
 
@@ -389,7 +419,8 @@ export async function createMemoryTools(config: MemoryToolsConfig): Promise<Memo
       try {
         const snapshot = await withStore(async () => ({
           record: await readStoredRecord(recordsDir, key),
-          purgeGeneration: await readPurgeGeneration(historyHandle)
+          purgeGeneration: await readPurgeGeneration(historyHandle),
+          lastChange: (await readMemoryHistory(historyHandle, { key, limit: 1 }))[0]?.id
         }));
         const current = snapshot.record;
         if (expectedRevision !== undefined && expectedRevision !== (current?.revision ?? current?.updated_at ?? null)) {
@@ -401,21 +432,24 @@ export async function createMemoryTools(config: MemoryToolsConfig): Promise<Memo
         await requireWriteApproval(operation, key);
         return await withStore(async () => {
           if (snapshot.purgeGeneration !== await readPurgeGeneration(historyHandle) ||
+              snapshot.lastChange !== (await readMemoryHistory(historyHandle, { key, limit: 1 }))[0]?.id ||
               !isDeepStrictEqual(current, await readStoredRecord(recordsDir, key))) {
             throw new MemoryConflictError();
           }
           await assertMemoryHistoryReady(historyHandle);
-          const changeId = proposedRevision && `chg_${proposedRevision}`;
-          if (changeId && (await readMemoryHistory(historyHandle)).some((record) => record.id === changeId)) {
+          const revision = proposedRevision ?? randomUUID();
+          const changeId = `chg_${revision}`;
+          if (proposedRevision && ((await readPurgeLedger(historyHandle.directory)).purge_ledger.includes(portableRevision(revision)) ||
+              (await readMemoryHistory(historyHandle)).some((record) => portableRevision(record.id) === portableRevision(revision)))) {
             throw new MemoryConflictError("The proposed Memory revision is already committed.");
           }
           const timestamp = nowIso();
           const next = operation === "delete" ? null : {
             key,
-            value: await resolveValue(current),
+            value: copyRecordValue(await resolveValue(current)),
             created_at: current?.created_at ?? timestamp,
             updated_at: timestamp,
-            revision: proposedRevision ?? randomUUID()
+            revision
           };
           const change = {
             next,
@@ -423,10 +457,10 @@ export async function createMemoryTools(config: MemoryToolsConfig): Promise<Memo
               operation, key,
               previous_state: current ? current.value : null,
               next_state: next ? next.value : null,
-              restored_from: version
+              ...(version === undefined ? {} : { restored_from: version })
             })
           };
-          if (changeId) change.history.id = changeId;
+          change.history.id = changeId;
           await startMemoryChange(historyHandle, change, signal);
           await completeChange(historyHandle, change);
           emitAuditLog({ category: "memory", action: operation, outcome: "success", target: key });

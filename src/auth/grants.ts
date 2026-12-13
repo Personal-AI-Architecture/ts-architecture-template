@@ -5,6 +5,8 @@ import {
 import { promises as fs } from "node:fs";
 import { join } from "node:path";
 import { emitAuditLog } from "../types/audit";
+import { isExactJsonNumber, parseMemoryJson, stringifyMemoryJson } from "../types/json";
+import type { ReviewedReadScope, RevokedReviewedIdentity } from "./portable";
 
 interface ExternalIdentity {
   id: string;
@@ -28,9 +30,22 @@ interface SignedGrant {
   signature: string;
 }
 
+interface ReviewedGrant {
+  format: "paa-reviewed-read-grant/1";
+  identity: ExternalIdentity;
+  resource: { path: string };
+  reviewed_revision: string;
+  scope: ReviewedReadScope;
+  action: "read";
+}
+
+type ReadGrant = SignedGrant | ReviewedGrant;
+type VerifyExactRead = (identity: unknown, policy: unknown) => Promise<ReviewedReadScope>;
+
 interface StoredGrant {
   envelope: SignedGrant;
   active: boolean;
+  recorded_at?: string;
 }
 
 interface PendingGrant {
@@ -44,14 +59,18 @@ interface GrantState {
   grants: StoredGrant[];
   pending: PendingGrant[];
   removed_keys: string[];
+  reviewed_grants?: ReviewedGrant[];
+  removed_actor_ids?: string[];
+  revoked_reviewed_identities?: RevokedReviewedIdentity[];
 }
 
 interface Challenge {
   id: string;
   purpose: "activate" | "read";
-  grant: SignedGrant;
+  grant: ReadGrant;
   message: string;
   expires: number;
+  verifyReview?: VerifyExactRead;
 }
 
 export class GrantError extends Error {
@@ -62,6 +81,7 @@ export class GrantError extends Error {
 
 function canonical(value: unknown): string {
   if (Array.isArray(value)) return `[${value.map(canonical).join(",")}]`;
+  if (isExactJsonNumber(value)) return stringifyMemoryJson(value);
   if (value && typeof value === "object") {
     const entries = Object.entries(value).filter(([, entry]) => entry !== undefined);
     entries.sort(([left], [right]) => left < right ? -1 : left === right ? 0 : 1);
@@ -129,21 +149,57 @@ function parseGrant(value: unknown): SignedGrant {
   return value as unknown as SignedGrant;
 }
 
-function grantId(grant: SignedGrant): string {
-  return digest(canonical(grant));
+function grantId(grant: ReadGrant): string {
+  if (grant.format === "paa-read-grant/1") return digest(canonical(grant));
+  const { reviewed_revision: _revision, ...scope } = grant;
+  return digest(canonical(scope));
 }
 
 async function loadState(file: string): Promise<GrantState> {
-  const state = JSON.parse(await fs.readFile(file, "utf8")) as GrantState;
+  const state = parseMemoryJson(await fs.readFile(file, "utf8")) as GrantState;
   if (state.version !== 1 || typeof state.signing_key !== "string" || !Array.isArray(state.grants) ||
-      !Array.isArray(state.pending) || !Array.isArray(state.removed_keys)) {
+      !Array.isArray(state.pending) || !Array.isArray(state.removed_keys) ||
+      (state.reviewed_grants !== undefined && !Array.isArray(state.reviewed_grants)) ||
+      (state.removed_actor_ids !== undefined && !Array.isArray(state.removed_actor_ids)) ||
+      (state.revoked_reviewed_identities !== undefined && !Array.isArray(state.revoked_reviewed_identities))) {
     throw new Error("Invalid portable grant state.");
   }
   for (const grant of state.grants) {
     parseGrant(grant.envelope);
-    if (typeof grant.active !== "boolean") throw new Error("Invalid grant status.");
+    if (typeof grant.active !== "boolean" ||
+        (grant.recorded_at !== undefined && !Number.isFinite(Date.parse(grant.recorded_at)))) {
+      throw new Error("Invalid grant status.");
+    }
+  }
+  for (const grant of state.reviewed_grants ?? []) {
+    if (grant.format !== "paa-reviewed-read-grant/1" || grant.action !== "read" ||
+        !safeText(grant.reviewed_revision) || grant.resource?.path !== grant.scope?.path ||
+        grant.identity?.id !== grant.scope?.identity?.id || !safeText(grant.resource?.path)) {
+      throw new Error("Invalid reviewed read grant.");
+    }
+    parseIdentity(grant.identity);
   }
   return state;
+}
+
+function allGrants(state: GrantState): ReadGrant[] {
+  return [...state.grants.map(({ envelope }) => envelope), ...state.reviewed_grants ?? []];
+}
+
+function activeGrant(state: GrantState, id: unknown, path: unknown): ReadGrant | undefined {
+  if (typeof id !== "string") return undefined;
+  return [...state.grants.filter(({ active }) => active).map(({ envelope }) => envelope), ...state.reviewed_grants ?? []]
+    .find(grant => grant.resource.path === path && grantId(grant) === id);
+}
+
+function wasRemoved(state: GrantState, identity: ExternalIdentity): boolean {
+  return state.removed_keys.includes(identity.public_key) || Boolean(state.removed_actor_ids?.includes(identity.id));
+}
+
+function identityConflicts(state: GrantState, identity: ExternalIdentity, format: ReadGrant["format"]): boolean {
+  return allGrants(state).some(grant => grant.identity.id === identity.id &&
+    (grant.identity.public_key !== identity.public_key || grant.format !== format ||
+      grant.identity.display_name !== identity.display_name || grant.identity.type !== identity.type));
 }
 
 async function saveState(file: string, state: GrantState): Promise<void> {
@@ -158,7 +214,8 @@ async function saveState(file: string, state: GrantState): Promise<void> {
 
 export async function createGrantAuthority<TRecord extends { key: string }>(
   authRoot: string,
-  readRecord: (path: string) => Promise<TRecord | null>
+  readRecord: (path: string) => Promise<TRecord | null>,
+  isLocalIdentity?: (id: string) => Promise<boolean>
 ) {
   const directory = join(authRoot, "auth");
   const file = join(directory, "portable-grants.json");
@@ -181,18 +238,25 @@ export async function createGrantAuthority<TRecord extends { key: string }>(
   const challenges = new Map<string, Challenge>();
   let queue = Promise.resolve();
 
+  async function readGrantState(): Promise<GrantState> {
+    try { return await loadState(file); }
+    catch { throw new GrantError(503, "auth_unavailable", "The portable grant authority is unavailable."); }
+  }
+
   function exclusive<T>(work: () => Promise<T>): Promise<T> {
     const next = queue.then(work);
     queue = next.then(() => undefined, () => undefined);
     return next;
   }
 
-  async function matchResource(grant: SignedGrant): Promise<TRecord | null> {
+  async function matchResource(grant: ReadGrant, forActivation = false): Promise<TRecord | null> {
     const record = await readRecord(grant.resource.path);
-    return record?.key === grant.resource.path && digest(canonical(record)) === grant.resource.sha256 ? record : null;
+    if (record?.key !== grant.resource.path) return null;
+    if (grant.format === "paa-read-grant/1") return digest(canonical(record)) === grant.resource.sha256 ? record : null;
+    return !forActivation || ("revision" in record && record.revision === grant.reviewed_revision) ? record : null;
   }
 
-  function issueChallenge(purpose: Challenge["purpose"], grant: SignedGrant) {
+  function issueChallenge(purpose: Challenge["purpose"], grant: ReadGrant, verifyReview?: VerifyExactRead) {
     const now = Date.now();
     for (const [id, challenge] of challenges) {
       if (challenge.expires <= now) challenges.delete(id);
@@ -201,8 +265,10 @@ export async function createGrantAuthority<TRecord extends { key: string }>(
     const id = randomUUID();
     const expires = now + 5 * 60 * 1000;
     const message = canonical({ format: "paa-read-grant-challenge/1", audience: fingerprint, purpose,
-      grant_id: grantId(grant), path: grant.resource.path, id, expires });
-    challenges.set(id, { id, purpose, grant, message, expires });
+      grant_id: grantId(grant), path: grant.resource.path, id, expires,
+      ...(grant.format === "paa-reviewed-read-grant/1" && purpose === "activate"
+        ? { reviewed_revision: grant.reviewed_revision } : {}) });
+    challenges.set(id, { id, purpose, grant, message, expires, verifyReview });
     return { challenge_id: id, message, expires_at: new Date(expires).toISOString() };
   }
 
@@ -224,21 +290,20 @@ export async function createGrantAuthority<TRecord extends { key: string }>(
       catch { throw new GrantError(400, "invalid_identity", "Provide a supported non-human identity with its Ed25519 public key."); }
       if (!safeText(path)) throw new GrantError(400, "invalid_resource", "An exact Memory path is required.");
       return exclusive(async () => {
-        const state = await loadState(file);
+        const state = await readGrantState();
         const record = await readRecord(path);
         if (!record || record.key !== path) throw new GrantError(404, "resource_not_found", "The Memory record does not exist.");
-        if (state.removed_keys.includes(identity.public_key)) {
+        if (wasRemoved(state, identity)) {
           throw new GrantError(409, "identity_removed", "This identity was removed from the instance.");
         }
-        if (state.grants.some(({ envelope }) => envelope.identity.id === identity.id &&
-          envelope.identity.public_key !== identity.public_key)) {
+        if (identityConflicts(state, identity, "paa-read-grant/1") || await isLocalIdentity?.(identity.id)) {
           throw new GrantError(409, "identity_conflict", "This identity ID belongs to another key.");
         }
         const payload = { format: "paa-read-grant/1", id: randomUUID(), issuer_key: issuerKey, identity,
           resource: { path, sha256: digest(canonical(record)) }, action: "read" } as const;
         const envelope = { ...payload, signature: sign(null, Buffer.from(canonical(payload)), privateKey).toString("base64url") };
         emitAuditLog({ category: "auth", action: "grant_issued", outcome: "success", target: path });
-        state.grants.push({ envelope, active: false });
+        state.grants.push({ envelope, active: false, recorded_at: new Date().toISOString() });
         await saveState(file, state);
         return envelope;
       });
@@ -246,16 +311,15 @@ export async function createGrantAuthority<TRecord extends { key: string }>(
 
     async prepare(envelope: unknown, trustedFingerprint: unknown) {
       return exclusive(async () => {
-        const state = await loadState(file);
+        const state = await readGrantState();
         let grant: SignedGrant;
         try {
           grant = parseGrant(envelope);
           if (digest(Buffer.from(grant.issuer_key, "base64url")) !== trustedFingerprint) {
             throw new Error("The source issuer does not match the trusted fingerprint.");
           }
-          if (state.removed_keys.includes(grant.identity.public_key)) throw new Error("This identity was removed from the instance.");
-          if (state.grants.some(({ envelope }) => envelope.identity.id === grant.identity.id &&
-            envelope.identity.public_key !== grant.identity.public_key)) {
+          if (wasRemoved(state, grant.identity)) throw new Error("This identity was removed from the instance.");
+          if (identityConflicts(state, grant.identity, grant.format) || await isLocalIdentity?.(grant.identity.id)) {
             throw new Error("This identity ID belongs to another key.");
           }
           if (!await matchResource(grant)) throw new Error("The original Memory revision could not be verified.");
@@ -272,42 +336,76 @@ export async function createGrantAuthority<TRecord extends { key: string }>(
       });
     },
 
+    async prepareReviewed(identity: unknown, policy: unknown, publicKey: unknown, sourceRevision: unknown,
+      confirmation: unknown, verifyReview: VerifyExactRead) {
+      const scope = await verifyReview(identity, policy);
+      if (confirmation !== scope.identity.id || !safeText(sourceRevision)) {
+        throw new GrantError(400, "review_required", "Confirm the independently verified identity and source Memory revision.");
+      }
+      let recipient: ExternalIdentity;
+      try {
+        const { id, display_name, type } = scope.identity;
+        recipient = parseIdentity({ id, display_name, type, public_key: publicKey });
+      } catch {
+        throw new GrantError(400, "invalid_identity", "Provide the independently verified non-human actor's new Ed25519 public key.");
+      }
+      const grant: ReviewedGrant = { format: "paa-reviewed-read-grant/1", identity: recipient,
+        resource: { path: scope.path }, scope, reviewed_revision: sourceRevision, action: "read" };
+      return exclusive(async () => {
+        const state = await readGrantState();
+        if (wasRemoved(state, recipient) || identityConflicts(state, recipient, grant.format) ||
+            await isLocalIdentity?.(recipient.id) || !await matchResource(grant, true)) {
+          throw new GrantError(409, "grant_scope_unverified", "The reviewed identity conflicts or the imported revision cannot be verified.");
+        }
+        emitAuditLog({ category: "auth", action: "import_identity_and_scope_reviewed", outcome: "success",
+          target: String(scope.policy.resource) });
+        return { active: false, ...issueChallenge("activate", grant, verifyReview) };
+      });
+    },
+
     async activate(id: unknown, signature: unknown) {
       return exclusive(async () => {
-        const { grant } = consumeChallenge("activate", id, signature);
-        const state = await loadState(file);
-        if (state.removed_keys.includes(grant.identity.public_key) ||
-            state.grants.some(({ envelope }) => envelope.identity.id === grant.identity.id &&
-              envelope.identity.public_key !== grant.identity.public_key) || !await matchResource(grant)) {
+        const state = await readGrantState();
+        const { grant, verifyReview } = consumeChallenge("activate", id, signature);
+        if (wasRemoved(state, grant.identity) || identityConflicts(state, grant.identity, grant.format) ||
+            await isLocalIdentity?.(grant.identity.id) || !await matchResource(grant, true)) {
           throw new GrantError(409, "grant_scope_unverified", "The original grant is no longer eligible for activation.");
         }
         const idForGrant = grantId(grant);
-        const existing = state.grants.find(({ envelope }) => grantId(envelope) === idForGrant);
-        if (existing) existing.active = true;
-        else state.grants.push({ envelope: grant, active: true });
-        state.pending = state.pending.filter(({ envelope }) => digest(canonical(envelope)) !== idForGrant);
-        emitAuditLog({ category: "auth", action: "grant_activated", outcome: "success", target: grant.resource.path });
+        let action = "grant_activated";
+        if (grant.format === "paa-reviewed-read-grant/1") {
+          if (!verifyReview) throw new GrantError(409, "grant_scope_unverified", "The original staged records were not verified.");
+          await verifyReview(grant.scope.identity, grant.scope.policy);
+          const reviewed = state.reviewed_grants ?? [];
+          if (!reviewed.some(candidate => grantId(candidate) === idForGrant)) reviewed.push(grant);
+          state.reviewed_grants = reviewed;
+          action = "import_grant_activated";
+        } else {
+          const existing = state.grants.find(({ envelope }) => grantId(envelope) === idForGrant);
+          if (existing) existing.active = true;
+          else state.grants.push({ envelope: grant, active: true, recorded_at: new Date().toISOString() });
+          state.pending = state.pending.filter(({ envelope }) => digest(canonical(envelope)) !== idForGrant);
+        }
         await saveState(file, state);
+        emitAuditLog({ category: "auth", action, outcome: "success", target: grant.resource.path });
         return { grant_id: idForGrant, active: true };
       });
     },
 
     async challenge(id: unknown, path: unknown) {
-      const state = await loadState(file);
-      const entry = typeof id === "string" ? state.grants.find(({ envelope, active }) =>
-        active && envelope.resource.path === path && grantId(envelope) === id) : undefined;
-      if (!entry || state.removed_keys.includes(entry.envelope.identity.public_key)) {
+      const state = await readGrantState();
+      const grant = activeGrant(state, id, path);
+      if (!grant || wasRemoved(state, grant.identity)) {
         throw new GrantError(403, "grant_denied", "There is no active grant for this resource.");
       }
-      return issueChallenge("read", entry.envelope);
+      return issueChallenge("read", grant);
     },
 
     async read(id: unknown, signature: unknown, path: unknown) {
       return exclusive(async () => {
+        const state = await readGrantState();
         const { grant } = consumeChallenge("read", id, signature);
-        const state = await loadState(file);
-        if (path !== grant.resource.path || state.removed_keys.includes(grant.identity.public_key) ||
-            !state.grants.some(({ envelope, active }) => active && grantId(envelope) === grantId(grant))) {
+        if (path !== grant.resource.path || wasRemoved(state, grant.identity) || !activeGrant(state, grantId(grant), path)) {
           throw new GrantError(403, "grant_denied", "There is no active grant for this resource.");
         }
         const record = await matchResource(grant);
@@ -320,11 +418,22 @@ export async function createGrantAuthority<TRecord extends { key: string }>(
 
     async remove(id: unknown) {
       return exclusive(async () => {
-        const state = await loadState(file);
-        const key = state.grants.find(({ envelope }) => grantId(envelope) === id)?.envelope.identity.public_key;
-        if (!key) return false;
+        const state = await readGrantState();
+        const removed = allGrants(state).find(grant => grantId(grant) === id);
+        if (!removed) return false;
+        const key = removed.identity.public_key;
+        const removedGrants = allGrants(state).filter(grant => grant.identity.public_key === key);
         state.removed_keys.push(key);
+        state.removed_actor_ids = [...new Set([...(state.removed_actor_ids ?? []), ...removedGrants.map(grant => grant.identity.id)])];
+        const revoked = new Map((state.revoked_reviewed_identities ?? []).map(identity => [identity.id, identity]));
+        for (const grant of removedGrants) {
+          if (grant.format === "paa-reviewed-read-grant/1") {
+            revoked.set(grant.identity.id, { ...grant.scope.identity, status: "revoked" });
+          }
+        }
+        state.revoked_reviewed_identities = [...revoked.values()];
         state.grants = state.grants.filter(({ envelope }) => envelope.identity.public_key !== key);
+        state.reviewed_grants = (state.reviewed_grants ?? []).filter(grant => grant.identity.public_key !== key);
         state.pending = state.pending.filter(({ envelope }) => {
           try { return parseGrant(envelope).identity.public_key !== key; }
           catch { return true; }
@@ -339,10 +448,11 @@ export async function createGrantAuthority<TRecord extends { key: string }>(
     },
 
     async export() {
-      const state = await loadState(file);
-      return { issuer_fingerprint: fingerprint, grants: state.grants.map(({ envelope, active }) => ({
-        id: grantId(envelope), active, envelope
-      })), pending: state.pending };
+      const state = await readGrantState();
+      return { issuer_fingerprint: fingerprint, grants: state.grants.map(({ envelope, active, recorded_at }) => ({
+        id: grantId(envelope), active, envelope, recorded_at
+      })), reviewed_grants: (state.reviewed_grants ?? []).map(({ scope }) => scope), pending: state.pending,
+        removed_actor_ids: state.removed_actor_ids ?? [], revoked_reviewed_identities: state.revoked_reviewed_identities ?? [] };
     }
   };
 }

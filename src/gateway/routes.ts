@@ -6,6 +6,8 @@ const crypto = require("crypto") as {
 };
 
 import {
+  type AgentLoopCancelRequest,
+  type AgentLoopCancelResponse,
   type AgentLoopActorHeaders,
   type AgentLoopChatRequest,
   type AgentLoopStreamEvent,
@@ -18,6 +20,7 @@ import {
 } from "../types/contracts";
 import { contextCost, DEFAULT_CONTEXT_LIMITS, modelLimit, selectCompleteTurns, type ContextLimits } from "../types/context";
 import { AuditUnavailableError, emitAuditLog } from "../types/audit";
+import { parseMemoryJson, stringifyMemoryJson } from "../types/json";
 import { toErrorDiagnostics, toSafeClientMessage } from "../types/safety";
 import { GatewayConversationNotFoundError, type GatewayConversationStore, type GatewayTurnOutcome } from "./conversation-store";
 import { createTurnQueue, releaseOnStreamEnd } from "./turn-queue";
@@ -33,6 +36,7 @@ export interface GatewayAgentLoopHandlerRequest {
 export interface GatewayAgentLoopHandler {
   readonly context_limits?: ContextLimits;
   handle(request: GatewayAgentLoopHandlerRequest): AsyncGenerator<AgentLoopStreamEvent>;
+  cancel?(request: AgentLoopCancelRequest): AgentLoopCancelResponse | Promise<AgentLoopCancelResponse>;
 }
 
 export interface GatewayRouteRequest {
@@ -41,6 +45,7 @@ export interface GatewayRouteRequest {
   headers?: Record<string, string | string[] | undefined>;
   body?: unknown;
   auth_context?: AuthContext;
+  auth_signal?: AbortSignal;
   signal?: AbortSignal;
 }
 
@@ -64,6 +69,7 @@ export interface GatewayRoutesConfig {
     model: string;
     provider: string;
     unavailable?: boolean;
+    selection_id?: string;
     disclosure?: { destination: string; location: "local" | "remote"; message: string };
   }>;
   context_limits?: ContextLimits;
@@ -257,14 +263,6 @@ function createJsonResponse(status: number, body: unknown): GatewayRouteResponse
   };
 }
 
-function toCorrelationId(metadata: Record<string, unknown>): string {
-  const existing = metadata.correlation_id;
-  if (typeof existing === "string" && existing.trim().length > 0) {
-    return existing.trim();
-  }
-  return createIdentifier("corr");
-}
-
 function toSafeErrorEvent(message: string, code = "provider_error"): GatewayStreamEvent {
   return {
     event: "error",
@@ -349,7 +347,7 @@ function parseToolResultOutput(value: unknown): unknown {
     return value;
   }
   try {
-    return JSON.parse(value);
+    return parseMemoryJson(value);
   } catch {
     return value;
   }
@@ -406,7 +404,7 @@ export function createGatewayRoutes(config: GatewayRoutesConfig): GatewayRoutes 
         release = turns.reserve(id);
       });
       if (response.stream && release) {
-        response.stream = releaseOnStreamEnd(response.stream, release, request.signal);
+        response.stream = releaseOnStreamEnd(response.stream, release, request.signal, request.auth_signal);
         release = undefined;
       }
       return response;
@@ -438,6 +436,14 @@ export function createGatewayRoutes(config: GatewayRoutesConfig): GatewayRoutes 
           message: "The selected model is unavailable through the selected provider."
         });
       }
+      const confirmedSelection = findHeaderValue(request.headers, "If-PAA-Model-Selection");
+      if (confirmedSelection !== undefined &&
+          (!("selection_id" in selection) || confirmedSelection !== selection.selection_id)) {
+        return createJsonResponse(409, {
+          code: "model_selection_changed",
+          message: "The model destination changed. Review the current disclosure before sending this message."
+        });
+      }
       if ("disclosure" in selection && selection.disclosure) {
         disclosureHeaders = {
           "X-PAA-Model-Destination": selection.disclosure.destination,
@@ -458,7 +464,7 @@ export function createGatewayRoutes(config: GatewayRoutesConfig): GatewayRoutes 
         message: "No safe context limit for selected provider and model."
       });
     }
-    const correlationId = request.auth_context?.correlation_id ?? toCorrelationId(requestMetadata);
+    const correlationId = request.auth_context?.correlation_id ?? createIdentifier("corr");
     const actorId = actorHeaders["X-Actor-ID"];
     const contextTools = config.context_tools ?? [];
     if (contextCost([{ role: "user", content: parsed.content }], contextTools) > limit) {
@@ -535,13 +541,8 @@ export function createGatewayRoutes(config: GatewayRoutesConfig): GatewayRoutes 
       const finishedCalls = new Set<string>();
       let toolResultsStarted = false;
 
-      function flushAssistantMessage(force = false): void {
-        if (assistantParts.length === 0 && !force) {
-          return;
-        }
-        if (assistantParts.length === 0) {
-          assistantParts = [{ type: "text", text: "" }];
-        }
+      function flushAssistantMessage(): void {
+        if (assistantParts.length === 0) return;
         const toolCalls = assistantParts.flatMap((part) =>
           part.type === "tool_call" ? [{ id: part.id, source_id: part.source_id, name: part.name, arguments: part.arguments }] : []);
         pendingMessages.push({
@@ -567,7 +568,8 @@ export function createGatewayRoutes(config: GatewayRoutesConfig): GatewayRoutes 
       function cancellationEvent(): GatewayStreamEvent {
         emitAuditLog({ category: "gateway", action: "turn_cancelled", outcome: "cancelled",
           correlation_id: correlationId, actor_id: actorId });
-        return toSafeErrorEvent("The active turn was cancelled.", "auth_error");
+        return { event: "error", data: { _event_type: "error", code: "auth_error", correlation_id: correlationId,
+          message: "The active turn was cancelled." } };
       }
 
       async function failTurn(event: GatewayStreamEvent): Promise<GatewayStreamEvent> {
@@ -583,7 +585,8 @@ export function createGatewayRoutes(config: GatewayRoutesConfig): GatewayRoutes 
           await persistTurn({ status: "failed", code, message });
           return {
             event: "error",
-            data: { _event_type: "error", code, message, ...(code === "capability_unsupported" ? { capability } : {}) }
+            data: { _event_type: "error", code, message, correlation_id: correlationId,
+              ...(code === "capability_unsupported" ? { capability } : {}) }
           };
         } catch (error) {
           if (request.signal?.aborted) return cancellationEvent();
@@ -592,7 +595,21 @@ export function createGatewayRoutes(config: GatewayRoutesConfig): GatewayRoutes 
         }
       }
 
+      function cancelAgentLoop() {
+        const reason = request.auth_signal?.aborted ? "auth_revoked" : "client_cancelled";
+        try {
+          const acknowledgement = config.agent_loop_handler.cancel?.({
+            method: "POST", path: "/agent-loop/cancel",
+            body: { correlation_id: correlationId, reason }
+          });
+          void Promise.resolve(acknowledgement).catch(() => {});
+        } catch {
+          // The same-process AbortSignal still reaches the Agent Loop and storage.
+        }
+      }
+      request.signal?.addEventListener("abort", cancelAgentLoop, { once: true });
       try {
+        request.signal?.throwIfAborted();
         if (selection.omitted_turn_count > 0) {
           yield {
             event: "context_notice",
@@ -672,7 +689,9 @@ export function createGatewayRoutes(config: GatewayRoutesConfig): GatewayRoutes 
               toolResultsStarted = pendingCalls.size > 0;
               flushAssistantMessage();
               if (data && id) {
-                const result = isError ? data.error : parseToolResultOutput(data.output);
+                const result = Object.prototype.hasOwnProperty.call(agentLoopEvent, "tool_result_value")
+                  ? agentLoopEvent.tool_result_value
+                  : isError ? data.error : parseToolResultOutput(data.output);
                 pendingMessages.push({
                   role: "tool",
                   tool_call_id: id,
@@ -711,8 +730,11 @@ export function createGatewayRoutes(config: GatewayRoutesConfig): GatewayRoutes 
               yield await failTurn(toSafeErrorEvent("The Agent Loop ended before all tool results arrived."));
               return;
             }
-            const lastOutput = pendingMessages[pendingMessages.length - 1];
-            flushAssistantMessage(lastOutput?.role !== "assistant");
+            if (!assistantParts.some(part => part.type === "text" && part.text.trim())) {
+              yield await failTurn(toSafeErrorEvent("The Agent Loop ended without an assistant reply."));
+              return;
+            }
+            flushAssistantMessage();
             let result;
             try {
               result = await persistTurn({ status: "completed" });
@@ -760,6 +782,8 @@ export function createGatewayRoutes(config: GatewayRoutesConfig): GatewayRoutes 
           ? toSafeErrorEvent("The Agent Loop stopped before completing the reply.")
           : toSafeErrorEvent("The Agent Loop is unavailable.", "agent_loop_unavailable");
         yield await failTurn(failure);
+      } finally {
+        request.signal?.removeEventListener("abort", cancelAgentLoop);
       }
     })();
 
@@ -802,7 +826,7 @@ export function createGatewayRoutes(config: GatewayRoutesConfig): GatewayRoutes 
           if (to !== null && Date.parse(conversation.created_at) > Date.parse(to)) continue;
           if (search) {
             const detail = await config.conversation_store.getConversationDetail(conversation.id);
-            if (!detail || !JSON.stringify(detail.messages).toLowerCase().includes(search)) continue;
+            if (!detail || !stringifyMemoryJson(detail.messages).toLowerCase().includes(search)) continue;
           }
           filtered.push(conversation);
         }

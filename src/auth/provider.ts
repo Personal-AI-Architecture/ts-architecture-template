@@ -483,34 +483,56 @@ export async function createAuthProvider(config: AuthProviderConfig): Promise<Au
   if (config.owner_actor_id !== undefined && (!ownerActorId || authMode !== "enforced")) {
     throw new Error("Owner-only authentication requires an owner ID and enforced Auth.");
   }
-  const state = await loadOrInitializeState(config);
+  let state = await loadOrInitializeState(config);
+  const owner = ownerActorId ?? state.actors[0]?.actor_id;
   if (!state.approval_rules && config.approval_rules) {
     state.approval_rules = config.approval_rules;
     await writeState(path.join(config.state_root, AUTH_DIRECTORY, AUTH_STATE_FILE), state);
   }
-  const authenticatedActors = new WeakSet<AuthActor>();
+  const credentials = new WeakMap<AuthActor, string>();
   const issuedContexts = new WeakMap<AuthContext, AuthActor>();
   const contextSignals = new WeakMap<AuthContext, AbortSignal>();
-  const actorSignals = new Map<string, AbortController>();
+  const actorSignals = new Map<string, { digest: string; controller: AbortController }>();
   let pendingChange = Promise.resolve();
 
   async function readLiveState(): Promise<PersistedAuthState> {
+    let live: PersistedAuthState;
     try {
       const file = path.join(config.state_root, AUTH_DIRECTORY, AUTH_STATE_FILE);
-      return validatePersistedState(JSON.parse(await fs.readFile(file, "utf8")));
+      live = validatePersistedState(JSON.parse(await fs.readFile(file, "utf8")));
     } catch {
       throw new AuthStateUnavailableError();
     }
+    state = live;
+    for (const [actorId, session] of actorSignals) {
+      if (!live.actors.some(record => record.actor_id === actorId && canAuthenticate(record) &&
+          record.token_digest === session.digest) && authMode !== DISABLED_MODE) {
+        actorSignals.delete(actorId);
+        session.controller.abort();
+      }
+    }
+    return live;
   }
 
   function canAuthenticate(actor: PersistedAuthActor): boolean {
     return !actor.disabled && (ownerActorId === undefined || actor.actor_id === ownerActorId);
   }
 
+  function currentIdentity(actor: AuthActor, live: PersistedAuthState): PersistedAuthActor | undefined {
+    return live.actors.find(record => record.actor_id === actor.actor_id && canAuthenticate(record) &&
+      record.token_digest === credentials.get(actor));
+  }
+
+  function rememberCredential(actor: AuthActor, digest: string): AuthActor {
+    Object.freeze(actor.permissions);
+    Object.freeze(actor);
+    credentials.set(actor, digest);
+    return actor;
+  }
+
   async function authenticate(request: AuthRequest): Promise<AuthActor | null> {
     if (authMode === DISABLED_MODE) {
-      const actor = buildDisabledModeActor();
-      authenticatedActors.add(actor);
+      const actor = rememberCredential(buildDisabledModeActor(), "");
       emitAuditLog({
         category: "auth",
         action: "authenticate",
@@ -557,8 +579,7 @@ export async function createAuthProvider(config: AuthProviderConfig): Promise<Au
       return null;
     }
 
-    const authenticated = toAuthActor(actor);
-    authenticatedActors.add(authenticated);
+    const authenticated = rememberCredential(toAuthActor(actor), actor.token_digest);
     emitAuditLog({
       category: "auth",
       action: "authenticate",
@@ -583,11 +604,14 @@ export async function createAuthProvider(config: AuthProviderConfig): Promise<Au
 
   async function evaluate(
     actor: AuthActor | null,
-    access: AuthorizationRequest
+    access: AuthorizationRequest,
+    inspect = false
   ): Promise<AuthorizationResult> {
     const live = authMode === DISABLED_MODE ? state : await readLiveState();
     const required = requiredPermissionsForAccess(live.policies, access);
-    const current = live.actors.find((record) => record.actor_id === actor?.actor_id && canAuthenticate(record));
+    const current = actor && (inspect
+      ? live.actors.find(record => record.actor_id === actor.actor_id && canAuthenticate(record))
+      : currentIdentity(actor, live));
 
     if (!actor || (authMode !== DISABLED_MODE && !current)) {
       const deniedResult = {
@@ -611,7 +635,8 @@ export async function createAuthProvider(config: AuthProviderConfig): Promise<Au
     }
 
     const actorPermissionSet = new Set(normalizePermissions(current?.permissions ?? actor.permissions));
-    const allowed = required.some((permission) => hasPermission(actorPermissionSet, permission));
+    const allowed = (ownerActorId !== undefined && current?.actor_id === ownerActorId) ||
+      required.some((permission) => hasPermission(actorPermissionSet, permission));
 
     const result = {
       actor_id: actor.actor_id,
@@ -635,11 +660,11 @@ export async function createAuthProvider(config: AuthProviderConfig): Promise<Au
   }
 
   async function authorize(actor: AuthActor | null, access: AuthorizationRequest): Promise<AuthorizationResult> {
-    return evaluate(actor && authenticatedActors.has(actor) ? actor : null, access);
+    return evaluate(actor && credentials.has(actor) ? actor : null, access);
   }
 
   async function inspectAuthorization(actorId: string, access: AuthorizationRequest): Promise<AuthorizationResult> {
-    return evaluate(await findActor(actorId), access);
+    return evaluate(await findActor(actorId), access, true);
   }
 
   function buildActorHeaders(actor: AuthActor): AgentLoopActorHeaders {
@@ -650,14 +675,14 @@ export async function createAuthProvider(config: AuthProviderConfig): Promise<Au
   }
 
   function issueContext(actor: AuthActor, correlationId: string): AuthContext {
-    if (!authenticatedActors.has(actor) || !correlationId.trim()) {
+    if (!credentials.has(actor) || !correlationId.trim()) {
       throw new Error("Auth context requires an authenticated actor and correlation ID.");
     }
     const record = state.actors.find((candidate) => candidate.actor_id === actor.actor_id);
     const context: AuthContext = Object.freeze({
       actor: Object.freeze({
         id: actor.actor_id,
-        type: actor.actor_id === (ownerActorId ?? state.actors[0]?.actor_id) ? "owner" : "service",
+        type: actor.actor_id === owner ? "owner" : "service",
         display_name: actor.display_name ?? actor.actor_id,
         status: "active",
         created: record?.created_at ?? actor.authenticated_at
@@ -674,8 +699,8 @@ export async function createAuthProvider(config: AuthProviderConfig): Promise<Au
   function verifyContext(context: unknown): boolean {
     if (!context || typeof context !== "object") return false;
     const actor = issuedContexts.get(context as AuthContext);
-    return !!actor && Date.parse((context as AuthContext).expires_at ?? "") > Date.now() && (authMode === DISABLED_MODE ||
-      state.actors.some((record) => record.actor_id === actor.actor_id && canAuthenticate(record)));
+    return !!actor && Date.parse((context as AuthContext).expires_at ?? "") > Date.now() &&
+      (authMode === DISABLED_MODE || !!currentIdentity(actor, state));
   }
 
   async function authorizeContext(context: unknown, access: AuthorizationRequest): Promise<boolean> {
@@ -706,9 +731,7 @@ export async function createAuthProvider(config: AuthProviderConfig): Promise<Au
     }
     const change = pendingChange.then(async () => {
       const live = await readLiveState();
-      const owner = ownerActorId ?? live.actors[0]?.actor_id;
-      if (!authenticatedActors.has(requestingActor) || requestingActor.actor_id !== owner ||
-          !live.actors.some(record => record.actor_id === owner && canAuthenticate(record))) {
+      if (requestingActor.actor_id !== owner || !currentIdentity(requestingActor, live)) {
         throw new Error("Owner authentication required to set approval rules.");
       }
       const action = "tool.execute.write";
@@ -730,17 +753,17 @@ export async function createAuthProvider(config: AuthProviderConfig): Promise<Au
     if (!actor) return undefined;
     const existing = contextSignals.get(context);
     if (existing) return existing;
-    let controller = actorSignals.get(actor.actor_id);
-    if (!controller) {
-      controller = new AbortController();
-      if (authMode !== DISABLED_MODE && !state.actors.some(record => record.actor_id === actor.actor_id && canAuthenticate(record))) {
-        controller.abort();
-      }
-      actorSignals.set(actor.actor_id, controller);
+    if (!verifyContext(context)) return AbortSignal.abort();
+    const digest = credentials.get(actor)!;
+    let session = actorSignals.get(actor.actor_id);
+    if (!session || session.digest !== digest) {
+      session?.controller.abort();
+      session = { digest, controller: new AbortController() };
+      actorSignals.set(actor.actor_id, session);
     }
     const lifetime = Date.parse(context.expires_at!) - Date.now();
     const signal = lifetime <= 0 ? AbortSignal.abort()
-      : combineAbortSignals([controller.signal, AbortSignal.timeout(lifetime)]);
+      : combineAbortSignals([session.controller.signal, AbortSignal.timeout(lifetime)]);
     contextSignals.set(context, signal);
     return signal;
   }
@@ -748,9 +771,7 @@ export async function createAuthProvider(config: AuthProviderConfig): Promise<Au
   async function revoke(actorId: string, requestingActor: AuthActor): Promise<boolean> {
     const change = pendingChange.then(async () => {
       const live = await readLiveState();
-      const owner = ownerActorId ?? live.actors[0]?.actor_id;
-      if (!authenticatedActors.has(requestingActor) || requestingActor.actor_id !== owner ||
-          !live.actors.some((record) => record.actor_id === owner && canAuthenticate(record))) {
+      if (requestingActor.actor_id !== owner || !currentIdentity(requestingActor, live)) {
         throw new Error("Owner authentication required to revoke an actor.");
       }
       const target = live.actors.find((record) => record.actor_id === actorId);
@@ -760,11 +781,15 @@ export async function createAuthProvider(config: AuthProviderConfig): Promise<Au
       const updated = { ...live, updated_at: timestamp, actors: live.actors.map((record) =>
         record === target ? { ...record, disabled: true, updated_at: timestamp } : record) };
       await writeState(path.join(config.state_root, AUTH_DIRECTORY, AUTH_STATE_FILE), updated);
-      state.actors = updated.actors;
-      state.updated_at = timestamp;
-      actorSignals.get(actorId)?.abort();
-      emitAuditLog({ category: "identity", action: "revoked", actor_id: requestingActor.actor_id,
-        outcome: "success", target: actorId });
+      try {
+        emitAuditLog({ category: "identity", action: "revoked", actor_id: requestingActor.actor_id,
+          outcome: "success", target: actorId });
+      } finally {
+        state = updated;
+        const revoked = actorSignals.get(actorId);
+        actorSignals.delete(actorId);
+        revoked?.controller.abort();
+      }
       return true;
     });
     pendingChange = change.then(() => undefined, () => undefined);
@@ -787,7 +812,6 @@ export async function createAuthProvider(config: AuthProviderConfig): Promise<Au
 
   async function exportState(): Promise<AuthExportPayload> {
     const live = await readLiveState();
-    const owner = ownerActorId ?? live.actors[0]?.actor_id;
     const payload = {
       exported_at: nowIso(),
       auth_mode: authMode,

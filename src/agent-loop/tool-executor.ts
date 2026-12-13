@@ -8,6 +8,7 @@ import {
 import { createApprovalGate, type ApprovalEvaluation, type ApprovalGate, type ToolApprovalEvent } from "../types/approval";
 import { emitAuditLog } from "../types/audit";
 import { toErrorDiagnostics } from "../types/safety";
+import { stringifyMemoryJson } from "../types/json";
 
 export interface ToolExecutionContext {
   metadata: AgentLoopRequestMetadata;
@@ -34,7 +35,7 @@ export interface ToolExecutionFailure {
   ok: false;
   tool_call: ToolCall;
   message: string;
-  failure_code?: "tool_not_allowed" | "scope_violation" | "unauthorized" | "approval_denied" | "execution_failed";
+  failure_code?: "tool_not_allowed" | "scope_violation" | "unauthorized" | "auth_unavailable" | "approval_denied" | "execution_failed";
   approval_request?: ApprovalEvaluation["approval_request"];
   approval_result?: ApprovalEvaluation["approval_result"];
 }
@@ -48,6 +49,7 @@ export interface ToolExecutor {
 export interface ToolExecutorConfig {
   tools: ToolDefinition[];
   handlers?: Record<string, ToolHandler>;
+  source_handlers?: ReadonlyMap<string, ReadonlyMap<string, ToolHandler>>;
   allowed_tool_sources?: string[];
   approval_gate?: ApprovalGate;
   request_approval?: (tool: ToolCall, context: ToolExecutionContext, mutatesState: boolean) => Promise<boolean | undefined>;
@@ -56,7 +58,7 @@ export interface ToolExecutorConfig {
 
 interface RegisteredTool {
   name: string;
-  source?: string;
+  source: string;
   mutates_state: boolean;
   required_permissions: string[];
 }
@@ -67,21 +69,10 @@ function serializeToolOutput(value: unknown): string {
   }
 
   try {
-    return JSON.stringify(value);
+    return stringifyMemoryJson(value);
   } catch {
     return String(value);
   }
-}
-
-function configuredToolNames(tools: ToolDefinition[]): Set<string> {
-  const names = new Set<string>();
-  for (const tool of tools) {
-    const name = normalizeToolDefinition(tool)?.name;
-    if (typeof name === "string" && name.trim().length > 0) {
-      names.add(name.trim());
-    }
-  }
-  return names;
 }
 
 function normalizeSource(value: unknown): string | undefined {
@@ -135,20 +126,24 @@ function inferMutatesState(tool: ToolDefinition): boolean {
   return normalizePermissions(tool.required_permissions).some((permission) => /:(write|edit|delete)\b/.test(permission));
 }
 
-function buildRegistry(tools: ToolDefinition[]): Map<string, RegisteredTool> {
-  const registry = new Map<string, RegisteredTool>();
+function buildRegistry(tools: ToolDefinition[]): Map<string, Map<string, RegisteredTool>> {
+  const registry = new Map<string, Map<string, RegisteredTool>>();
   for (const tool of tools) {
     const normalized = normalizeToolDefinition(tool);
     const name = normalized?.name?.trim();
     if (!normalized || !name) {
       continue;
     }
-    registry.set(name, {
+    const source = normalized.source?.trim() || inferSourceFromToolName(name) || "internal";
+    const candidates = registry.get(name) ?? new Map<string, RegisteredTool>();
+    if (candidates.has(source)) throw new Error(`Tool "${name}" was configured more than once for source "${source}".`);
+    candidates.set(source, {
       name,
-      source: normalized.source?.trim() || inferSourceFromToolName(name),
+      source,
       mutates_state: inferMutatesState(normalized),
       required_permissions: normalizePermissions(normalized.required_permissions)
     });
+    registry.set(name, candidates);
   }
   return registry;
 }
@@ -254,7 +249,6 @@ function toToolFailure(
 
 export function createToolExecutor(config: ToolExecutorConfig): ToolExecutor {
   const handlers = config.handlers ?? {};
-  const allowedToolNames = configuredToolNames(config.tools);
   const toolRegistry = buildRegistry(config.tools);
   const configuredAllowedSources = config.allowed_tool_sources === undefined ? undefined : normalizeSourceList(config.allowed_tool_sources);
   const approvalGate = config.approval_gate ?? createApprovalGate();
@@ -265,13 +259,17 @@ export function createToolExecutor(config: ToolExecutorConfig): ToolExecutor {
       const allowedSources = resolveAllowedSources(configuredAllowedSources, context.metadata);
 
       const jobs = toolCalls.map(async (rawToolCall): Promise<ToolExecutionResult> => {
+        context.signal?.throwIfAborted();
         const toolCall = normalizeToolCall(rawToolCall);
         if (!toolCall) {
           return toToolFailure(rawToolCall, "execution_failed");
         }
 
         const toolName = toolCall.name;
-        const registeredTool = toolRegistry.get(toolName);
+        const candidates = toolRegistry.get(toolName);
+        const registeredTool = toolCall.source_id === undefined
+          ? candidates?.size === 1 ? candidates.values().next().value : undefined
+          : candidates?.get(toolCall.source_id);
 
         emitAuditLog({
           category: "tool",
@@ -285,7 +283,7 @@ export function createToolExecutor(config: ToolExecutorConfig): ToolExecutor {
           }
         });
 
-        if (!allowedToolNames.has(toolName)) {
+        if (!candidates || (toolCall.source_id !== undefined && !registeredTool)) {
           emitAuditLog({
             category: "tool",
             action: "tool_call",
@@ -301,8 +299,7 @@ export function createToolExecutor(config: ToolExecutorConfig): ToolExecutor {
         }
 
         const source = registeredTool?.source;
-        if (!withinAllowedSources(normalizeSource(source), allowedSources) ||
-            (source && toolCall.source_id !== undefined && toolCall.source_id !== source)) {
+        if (!registeredTool || !withinAllowedSources(normalizeSource(source), allowedSources)) {
           emitAuditLog({
             category: "tool",
             action: "tool_scope_check",
@@ -318,9 +315,9 @@ export function createToolExecutor(config: ToolExecutorConfig): ToolExecutor {
           return toToolFailure(toolCall, "scope_violation");
         }
 
-        if (source) toolCall.source_id = source;
+        toolCall.source_id = registeredTool.source;
 
-        if (!canAccessTool(registeredTool?.required_permissions ?? [], actorPermissions)) {
+        if (!config.authorize && !canAccessTool(registeredTool.required_permissions, actorPermissions)) {
           emitAuditLog({
             category: "tool",
             action: "tool_authorization_check",
@@ -334,14 +331,24 @@ export function createToolExecutor(config: ToolExecutorConfig): ToolExecutor {
           });
           return toToolFailure(toolCall, "unauthorized");
         }
-        if (config.authorize && !await config.authorize(toolCall)) {
-          return toToolFailure(toolCall, "unauthorized");
+        if (config.authorize) {
+          try {
+            if (!await config.authorize(toolCall)) return toToolFailure(toolCall, "unauthorized");
+          } catch (error) {
+            context.signal?.throwIfAborted();
+            emitAuditLog({ category: "tool", action: "tool_authorization_check", outcome: "failure",
+              target: toolName, correlation_id: context.metadata.correlation_id, diagnostics: toErrorDiagnostics(error) });
+            return toToolFailure(toolCall, "auth_unavailable");
+          }
         }
 
-        const handler = handlers[toolName];
+        context.signal?.throwIfAborted();
+        const handler = config.source_handlers?.get(registeredTool.source)?.get(toolName)
+          ?? (candidates.size === 1 && Object.prototype.hasOwnProperty.call(handlers, toolName) ? handlers[toolName] : undefined);
         if (typeof handler !== "function") {
           return toToolFailure(toolCall, "tool_not_allowed");
         }
+        if (toolCall.invalid_arguments) return toToolFailure(toolCall, "execution_failed");
 
         let approval: ApprovalEvaluation | undefined;
         const approvalDecision = await config.request_approval?.(toolCall, context, registeredTool?.mutates_state ?? false);
@@ -395,10 +402,6 @@ export function createToolExecutor(config: ToolExecutorConfig): ToolExecutor {
 
         try {
           context.signal?.throwIfAborted();
-          if (toolCall.invalid_arguments) {
-            return toToolFailure(toolCall, "execution_failed", approval);
-          }
-
           const output = await handler(toolCall.arguments, context);
           context.signal?.throwIfAborted();
           emitAuditLog({

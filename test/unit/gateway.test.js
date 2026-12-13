@@ -32,6 +32,8 @@ const { createMemoryTools } = require("../../src/memory/tools.ts");
 const { createGatewayConversationStore } = require("../../src/gateway/conversation-store.ts");
 const { createGatewayRoutes } = require("../../src/gateway/routes.ts");
 const { createGatewayServer } = require("../../src/gateway/server.ts");
+const { createAgentLoopChatHandler } = require("../../src/agent-loop/index.ts");
+const { createToolExecutor } = require("../../src/agent-loop/tool-executor.ts");
 
 async function withTempMemoryRoot(run) {
   const memoryRoot = await fsp.mkdtemp(path.join(os.tmpdir(), "gateway-test-"));
@@ -80,6 +82,51 @@ test("gateway forwards canonical model errors without saving a reply", async () 
     assert.equal(agentLoop.calls.length, 1);
     const detail = await routes.handle({ method: "GET", path: `/conversations/${response.headers["X-Conversation-ID"]}` });
     assert.equal(detail.body.messages.length, 1);
+  });
+});
+
+test("gateway saves the same structured tool results sent on Model API continuation", async () => {
+  await withTempMemoryRoot(async memoryRoot => {
+    const tools = ["lookup_ok", "lookup_failed"].map(name => ({ name, source: "fixture", description: name, parameters: {} }));
+    let continuation;
+    const handler = createAgentLoopChatHandler({
+      tools,
+      tool_executor: createToolExecutor({
+        tools, handlers: {
+          lookup_ok: () => "false",
+          lookup_failed: () => { throw new Error("Fixture tool failed."); }
+        }
+      }),
+      model_adapter: {
+        name: "recording",
+        async *stream(request) {
+          if (request.messages.at(-1).role === "tool") {
+            continuation = request.messages.filter(message => message.role === "tool").map(message => message.content[0]);
+            yield { type: "text-delta", delta: { content: "Both results received." } };
+          } else {
+            for (const { name, source } of tools) {
+              yield { type: "tool-call", delta: { id: name, name, source_id: source, arguments: {} } };
+            }
+          }
+          yield { type: "done" };
+        }
+      }
+    });
+    const store = createGatewayConversationStore({ memory: await createMemoryTools({ memory_root: memoryRoot }) });
+    const gateway = createGatewayRoutes({ conversation_store: store, agent_loop_handler: handler });
+    const response = await gateway.handle({
+      method: "POST", path: "/conversations/messages",
+      headers: { "X-Actor-ID": "owner", "X-Actor-Permissions": "*" }, body: { content: [{ type: "text", text: "Look both up." }] }
+    });
+    const events = await collectEvents(response.stream);
+    assert.equal(events.at(-1).event, "done");
+    const results = events.filter(event => event.event === "tool-result");
+    assert.equal(results[0].data.output, "false");
+    assert.equal(results[1].data.error, "execution_failed");
+    assert.ok(results.every(event => !("tool_result_value" in event) && !("tool_result_value" in event.data)));
+    assert.deepEqual(continuation.map(part => part.result), ["false", { error: "execution_failed" }]);
+    const saved = await store.getConversationDetail(response.headers["X-Conversation-ID"]);
+    assert.deepEqual(saved.messages.filter(message => message.role === "tool").map(message => message.content[0]), continuation);
   });
 });
 
@@ -331,6 +378,50 @@ test("gateway queues same-conversation turns in order and excludes unfinished hi
     assert.deepEqual(messages.slice(-4).map(message => message.metadata?.view), ["first", undefined, "second", undefined]);
     assert.equal(messages[6].id, firstEvents.at(-1).data.message_id);
     assert.equal(messages[8].id, secondEvents.at(-1).data.message_id);
+  });
+});
+
+test("gateway rejects a stale disclosure and propagates revocation while a stream is paused", { timeout: 5000 }, async () => {
+  await withTempMemoryRoot(async memoryRoot => {
+    const store = createGatewayConversationStore({ memory: await createMemoryTools({ memory_root: memoryRoot }) });
+    const agentLoop = createAgentLoopHandler(() => [
+      { event: "text-delta", data: { content: "Partial" } },
+      { event: "done", data: { finish_reason: "stop" } }
+    ]);
+    const cancellations = [];
+    agentLoop.handler.cancel = request => {
+      cancellations.push(request);
+      return { status: 202, body: { correlation_id: request.body.correlation_id, status: "accepted" } };
+    };
+    const routes = createGatewayRoutes({
+      conversation_store: store, agent_loop_handler: agentLoop.handler,
+      current_selection: async () => ({ model: "mock", provider: "local", selection_id: "current" })
+    });
+    const revoked = new AbortController();
+    const post = selection => routes.handle({
+      method: "POST", path: "/conversations/messages", signal: revoked.signal, auth_signal: revoked.signal,
+      headers: { "X-Actor-ID": "owner", "X-Actor-Permissions": "*", "If-PAA-Model-Selection": selection },
+      body: { content: [{ type: "text", text: "Reply" }], metadata: { correlation_id: "caller-supplied" } }
+    });
+    const stale = await post("previous");
+    assert.equal(stale.status, 409);
+    assert.equal(stale.body.code, "model_selection_changed");
+    assert.deepEqual(await store.listConversations(), []);
+
+    const active = await post("current");
+    assert.equal((await active.stream.next()).value.data.content, "Partial");
+    revoked.abort();
+    const terminal = await active.stream.next();
+    const id = agentLoop.calls[0].body.metadata.correlation_id;
+    assert.notEqual(id, "caller-supplied");
+    assert.equal(agentLoop.calls[0].body.metadata.client_context.correlation_id, "caller-supplied");
+    assert.deepEqual(cancellations, [{ method: "POST", path: "/agent-loop/cancel",
+      body: { correlation_id: id, reason: "auth_revoked" } }]);
+    assert.deepEqual([terminal.value.event, terminal.value.data.code, terminal.value.data.correlation_id],
+      ["error", "auth_error", id]);
+    assert.equal((await active.stream.next()).done, true);
+    const history = await store.getConversationDetail(active.headers["X-Conversation-ID"]);
+    assert.deepEqual(history.messages.map(message => message.role), ["user"]);
   });
 });
 

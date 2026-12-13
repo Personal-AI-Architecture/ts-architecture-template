@@ -54,11 +54,12 @@ export function createTurnQueue() {
 }
 
 export function releaseOnStreamEnd<T extends { event: string }>(
-  stream: AsyncGenerator<T>, release: Release, signal?: AbortSignal
+  stream: AsyncGenerator<T>, release: Release, signal?: AbortSignal, authSignal?: AbortSignal
 ): AsyncGenerator<T> {
   const next = stream.next.bind(stream);
   const close = stream.return.bind(stream);
   const fail = stream.throw.bind(stream);
+  let started = false;
   function finish() {
     signal?.removeEventListener("abort", cancel);
     release();
@@ -74,6 +75,10 @@ export function releaseOnStreamEnd<T extends { event: string }>(
     }
   }
   function cancel() {
+    if (authSignal?.aborted) {
+      if (!started) finish();
+      return;
+    }
     void closed(undefined).catch(() => {});
   }
   async function closed(value: unknown): Promise<IteratorResult<T>> {
@@ -83,7 +88,10 @@ export function releaseOnStreamEnd<T extends { event: string }>(
       finish();
     }
   }
-  stream.next = (...args) => read(next(...args));
+  stream.next = (...args) => {
+    started = true;
+    return read(next(...args));
+  };
   stream.return = closed;
   stream.throw = (error) => read(fail(error));
   signal?.addEventListener("abort", cancel, { once: true });

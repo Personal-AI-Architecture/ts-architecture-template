@@ -142,7 +142,7 @@ test('live provider, Agent Loop and tool protocol swaps preserve the Gateway and
     const model = standard ? payload.model : payload.model_name;
     const messageList = standard ? payload.messages : payload.prompt;
     requests.push({ standard, model, payload });
-    const selected = payload.tools.find(tool => (standard ? tool.function.name : tool.name).startsWith('extra__'));
+    const selected = payload.tools.find(tool => (standard ? tool.function.name : tool.name) === (standard ? 'extra__' + advertised : advertised));
     const call = selected && messageList.at(-1).role !== 'tool';
     const name = selected && (standard ? selected.function.name : selected.name);
     if (standard) {
@@ -163,7 +163,7 @@ test('live provider, Agent Loop and tool protocol swaps preserve the Gateway and
     await once(listener, 'listening');
     const endpoint = `http://127.0.0.1:${listener.address().port}`;
     const profile = JSON.stringify({ local: { base_url: endpoint, model_context_limits: { first: 16384, second: 12000 } } });
-    const baseEnv = { RUNTIME_PROVIDER_ADAPTER: 'openai-compatible', PAA_MODEL_PROFILES_JSON: profile };
+    const baseEnv = { RUNTIME_PROVIDER_ADAPTER: 'openai-compatible', PAA_MODEL_PROFILES_JSON: profile, PAA_MODEL_ID: 'first' };
     const network = path.resolve('src/types/network.ts');
     const toolModule = path.join(root, 'tool.cjs');
     const modelModule = path.join(root, 'model.cjs');
@@ -223,8 +223,7 @@ test('live provider, Agent Loop and tool protocol swaps preserve the Gateway and
           if (!verified) { yield { event: 'error', data: { code: 'auth_error', message: 'Actor refused' } }; return; }
           await fs.writeFile(${JSON.stringify(actorTrace)}, JSON.stringify({ context: body.auth_context, metadata: body.metadata, body }));
           const catalog = await config.load_tools(signal, body.auth_context);
-          const selected = catalog.select_model_tool_names();
-          const tools = catalog.tools.filter(tool => selected.has(tool.name)).map(tool => ({
+          const tools = catalog.tools.filter(catalog.select_model_tools).map(tool => ({
             name: tool.name, description: tool.description, parameters: tool.parameters,
             source: { id: tool.source, kind: tool.source_kind ?? 'builtin' },
             visibility: { mode: 'always_send', authorization: tool.authorization }
@@ -377,8 +376,8 @@ test('live provider, Agent Loop and tool protocol swaps preserve the Gateway and
     const canonical = requests.at(-1).payload;
     assert.ok(canonical.prompt.every(message => Array.isArray(message.content) && message.content.length));
     assert.ok(canonical.prompt.some(message => message.role === 'tool' && message.content[0].type === 'tool_result'));
-    assert.deepEqual(canonical.tools.find(tool => tool.name === 'extra__inspect'), {
-      name: 'extra__inspect', description: 'Read a fixture', parameters: { type: 'object' },
+    assert.deepEqual(canonical.tools.find(tool => tool.source.id === 'extra' && tool.name === 'inspect'), {
+      name: 'inspect', description: 'Read a fixture', parameters: { type: 'object' },
       source: { id: 'extra', kind: 'fixture-protocol' }, visibility: { mode: 'always_send', authorization: 'permitted' }
     });
     await gateway.stop();

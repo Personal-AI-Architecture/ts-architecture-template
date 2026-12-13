@@ -240,7 +240,7 @@ test("disjoint source restrictions and forged source IDs cannot reach authorizat
   });
   const [forged] = await executor.executeMany([{ ...call, source_id: "auth" }], { metadata });
   assert.equal(disjoint.failure_code, "scope_violation");
-  assert.equal(forged.failure_code, "scope_violation");
+  assert.equal(forged.failure_code, "tool_not_allowed");
   assert.equal(authorizations, 0);
   const [permitted] = await executor.executeMany([call], { metadata });
   assert.equal(permitted.ok, true);

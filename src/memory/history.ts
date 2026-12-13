@@ -1,3 +1,5 @@
+import { parseMemoryJson, stringifyMemoryJson } from "../types/json";
+import { isDeepStrictEqual } from "node:util";
 import { constants, promises as fs, renameSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
@@ -47,18 +49,23 @@ function makeRecordId(): string {
 }
 
 function parseHistory(raw: string): MemoryHistoryRecord[] {
+  const ids = new Set<string>();
   return raw.split(/\r?\n/).filter((line) => line.trim()).map((line) => {
-    const record = JSON.parse(line) as MemoryHistoryRecord;
+    const record = parseMemoryJson(line) as MemoryHistoryRecord;
     if (!record || typeof record.id !== "string" || typeof record.key !== "string" ||
-        typeof record.timestamp !== "string" || !["write", "edit", "delete", "restore"].includes(record.operation)) {
+        typeof record.timestamp !== "string" || !Number.isFinite(Date.parse(record.timestamp)) ||
+        !record.id || ids.has(record.id) || !["write", "edit", "delete", "restore"].includes(record.operation) ||
+        !Object.prototype.hasOwnProperty.call(record, "previous_state") ||
+        !Object.prototype.hasOwnProperty.call(record, "next_state")) {
       throw new Error("Invalid Memory history record.");
     }
+    ids.add(record.id);
     return record;
   });
 }
 
 async function verifyHistoryContents(metadataPath: string, logPath: string): Promise<void> {
-  const metadata = JSON.parse(await fs.readFile(metadataPath, "utf8")) as MemoryHistoryMetadata;
+  const metadata = parseMemoryJson(await fs.readFile(metadataPath, "utf8")) as MemoryHistoryMetadata;
   if (!metadata || metadata.schema_version !== HISTORY_SCHEMA_VERSION ||
       typeof metadata.initialized_at !== "string") {
     throw new Error("Invalid Memory history metadata.");
@@ -117,7 +124,7 @@ export async function initializeMemoryHistory(memoryRoot: string): Promise<Memor
       try {
         const options = { encoding: "utf8", flag: "wx", mode: 0o600 } as const;
         await fs.writeFile(join(staging, HISTORY_LOG_FILE), "", options);
-        await fs.writeFile(join(staging, HISTORY_METADATA_FILE), `${JSON.stringify(metadata, null, 2)}\n`, options);
+        await fs.writeFile(join(staging, HISTORY_METADATA_FILE), `${stringifyMemoryJson(metadata, 2)}\n`, options);
         try { await fs.rmdir(directory); } catch (error) {
           if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
         }
@@ -156,8 +163,12 @@ export async function commitMemoryHistoryRecord(
   handle: MemoryHistoryHandle, record: MemoryHistoryRecord
 ): Promise<void> {
   const records = await readMemoryHistory(handle);
-  if (records.some((entry) => entry.id === record.id)) return;
-  await replaceMemoryFile(handle.log_path, [...records, record].map((entry) => JSON.stringify(entry)).join("\n") + "\n");
+  const committed = records.find((entry) => entry.id === record.id);
+  if (committed) {
+    if (!isDeepStrictEqual(committed, record)) throw new Error("Memory history revision has conflicting content.");
+    return;
+  }
+  await replaceMemoryFile(handle.log_path, [...records, record].map((entry) => stringifyMemoryJson(entry)).join("\n") + "\n");
 }
 
 export async function readPurgeGeneration(handle: MemoryHistoryHandle): Promise<string | null> {
@@ -175,12 +186,12 @@ async function readOptionalFile(file: string): Promise<string | null> {
 
 export async function readPendingChange(handle: MemoryHistoryHandle): Promise<unknown> {
   const raw = await readOptionalFile(join(handle.directory, PENDING_CHANGE_FILE));
-  return raw === null ? undefined : JSON.parse(raw);
+  return raw === null ? undefined : parseMemoryJson(raw);
 }
 
 export async function startMemoryChange(handle: MemoryHistoryHandle, change: unknown, signal?: AbortSignal): Promise<void> {
   await verifyHistoryContents(handle.metadata_path, handle.log_path);
-  await replaceMemoryFile(join(handle.directory, PENDING_CHANGE_FILE), JSON.stringify(change), signal);
+  await replaceMemoryFile(join(handle.directory, PENDING_CHANGE_FILE), stringifyMemoryJson(change), signal);
 }
 
 export async function finishMemoryChange(handle: MemoryHistoryHandle): Promise<void> {
@@ -217,7 +228,7 @@ export async function readPendingPurge(handle: MemoryHistoryHandle): Promise<str
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
     throw error;
   }
-  const record = JSON.parse(raw);
+  const record = parseMemoryJson(raw);
   if (typeof record?.key !== "string" || !record.key.trim()) {
     throw new Error("Invalid pending Memory purge.");
   }
@@ -245,18 +256,14 @@ export async function replaceMemoryFile(file: string, contents: string, signal?:
 export async function startMemoryPurge(handle: MemoryHistoryHandle, key: string): Promise<void> {
   await assertMemoryHistoryReady(handle);
   await verifyHistoryContents(handle.metadata_path, handle.log_path);
-  await replaceMemoryFile(join(handle.directory, PENDING_PURGE_FILE), JSON.stringify({ key }));
+  await replaceMemoryFile(join(handle.directory, PENDING_PURGE_FILE), stringifyMemoryJson({ key }));
 }
 
-export async function finishMemoryPurge(handle: MemoryHistoryHandle, key: string): Promise<void> {
-  const records = await readMemoryHistory(handle);
-  const remaining = records.filter((record) => record.key !== key);
-  if (remaining.length !== records.length) {
-    const log = remaining.map((record) => `${JSON.stringify(record)}\n`).join("");
-    await replaceMemoryFile(handle.log_path, log);
-  }
+export async function finishMemoryPurge(handle: MemoryHistoryHandle, history: MemoryHistoryRecord[]): Promise<void> {
+  const log = history.map(record => `${stringifyMemoryJson(record)}\n`).join("");
+  await replaceMemoryFile(handle.log_path, log);
   for (const name of await fs.readdir(handle.directory)) {
-    if ([HISTORY_LOG_FILE, PENDING_CHANGE_FILE, PENDING_PURGE_FILE, PURGE_GENERATION_FILE].some(
+    if ([HISTORY_LOG_FILE, PENDING_CHANGE_FILE, PENDING_PURGE_FILE, PURGE_GENERATION_FILE, "purge-ledger.json"].some(
         (file) => name.startsWith(`${file}.`)) && name.endsWith(".tmp")) {
       await fs.rm(join(handle.directory, name), { force: true });
     }

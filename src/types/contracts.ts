@@ -1,3 +1,5 @@
+import { parseMemoryJson } from "./json";
+
 export type MessageRole = "system" | "user" | "assistant" | "tool";
 
 export type ContentPart =
@@ -18,6 +20,7 @@ export interface ToolCall {
 export interface BaseMessage {
   role: MessageRole;
   content: string | ContentPart[];
+  extensions?: Record<string, unknown>;
 }
 
 export interface SystemMessage extends BaseMessage {
@@ -67,6 +70,7 @@ export interface ModelToolDefinition {
 export interface ModelMessage {
   role: MessageRole;
   content: ContentPart[];
+  extensions?: Record<string, unknown>;
 }
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {
@@ -84,7 +88,7 @@ function parseArguments(value: unknown): { arguments: Record<string, unknown>; i
 
   if (typeof value === "string") {
     try {
-      const parsed = JSON.parse(value);
+      const parsed = parseMemoryJson(value);
       const parsedRecord = asRecord(parsed);
       return parsedRecord ? { arguments: parsedRecord, invalid: false } : { arguments: {}, invalid: true };
     } catch {
@@ -196,6 +200,7 @@ export interface GatewayConversationMessage {
   tool_call_id?: string;
   model?: string;
   provider?: string;
+  extensions?: Record<string, unknown>;
 }
 
 export interface GatewayConversationDetail {
@@ -241,6 +246,21 @@ export type AgentLoopChatRequest = AgentLoopRequest & {
   metadata: AgentLoopRequestMetadata;
 };
 
+export interface AgentLoopCancelRequest {
+  method: "POST";
+  path: "/agent-loop/cancel";
+  body: {
+    correlation_id: string;
+    reason: "auth_revoked" | "client_cancelled" | "system_shutdown";
+  };
+}
+
+export interface AgentLoopCancelResponse {
+  status: 202 | 400;
+  body: { correlation_id: string; status: "accepted" | "already_finished" | "not_found" }
+    | { code: string; message: string };
+}
+
 export interface AgentLoopActorHeaders {
   "X-Actor-ID": string;
   "X-Actor-Permissions": string;
@@ -281,6 +301,8 @@ export type AgentLoopStreamErrorCode =
 export interface AgentLoopStreamEvent<TData = Record<string, unknown>> {
   event: AgentLoopStreamEventName;
   data?: TData;
+  /** Preserves the Model API value for in-process callers alongside the SSE string. */
+  tool_result_value?: unknown;
 }
 
 export interface CompletionRequest {

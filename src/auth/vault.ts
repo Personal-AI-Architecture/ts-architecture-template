@@ -196,8 +196,92 @@ async function writeProtectedVault(root: string, protectedVault: VaultEnvelope):
 export async function importProtectedVault(root: string, value: unknown, passphrase: string): Promise<void> {
   const envelope = decodeEnvelope(value);
   await decrypt(envelope, passphrase);
+  await saveImportedVault(root, envelope);
+}
+
+async function saveImportedVault(root: string, envelope: VaultEnvelope): Promise<void> {
   await fs.mkdir(join(root, "auth"), { recursive: true, mode: 0o700 });
-  await fs.writeFile(vaultFile(root), JSON.stringify(envelope), { encoding: "utf8", flag: "wx", mode: 0o600 });
+  const destination = vaultFile(root);
+  const temporary = `${destination}.${randomUUID()}.tmp`;
+  try {
+    await fs.writeFile(temporary, JSON.stringify(envelope), { encoding: "utf8", flag: "wx", mode: 0o600 });
+    await fs.link(temporary, destination);
+  } finally {
+    await fs.rm(temporary, { force: true });
+  }
+}
+
+const portablePurposes = new Map([
+  ["model.completions", "model.chat"],
+  ["mcp.tools", "tool.mcp"]
+]);
+
+function decodePortableField(value: unknown, encoding: "hex" | "base64url"): Buffer {
+  const pattern = encoding === "hex" ? /^(?:[0-9a-f]{2})+$/i : /^[A-Za-z0-9_-]+={0,2}$/;
+  if (typeof value !== "string" || !pattern.test(value)) throw new Error("Invalid portable vault encoding.");
+  const decoded = Buffer.from(value, encoding);
+  const canonical = encoding === "hex" ? value.toLowerCase() : value.replace(/=+$/, "");
+  if (decoded.toString(encoding) !== canonical) throw new Error("Invalid portable vault encoding.");
+  return decoded;
+}
+
+/** The peer vault keeps the credential reference, destination, purpose and issuer constraints.
+ * Its format has no separate service ID, so require the owner's explicit equivalent-service mapping. */
+export async function importPortableVault(
+  root: string, value: unknown, encodedSourceKey: Buffer, services: ReadonlyMap<string, string>, passphrase: string
+): Promise<void> {
+  const frame = value as { format?: string; nonce?: unknown; ciphertext?: unknown } | null;
+  const encoding = frame?.format === "paa-rust-aes-256-gcm-v1" ? "hex"
+    : frame?.format === "paa-python-aes-256-gcm-v1" ? "base64url" : undefined;
+  if (!frame || !encoding || Object.keys(frame).length !== 3 || typeof frame.ciphertext !== "string" ||
+      frame.ciphertext.length > 8 * 1024 * 1024) {
+    throw new Error("Unsupported or invalid portable vault envelope.");
+  }
+  const nonce = decodePortableField(frame.nonce, encoding);
+  const sealed = decodePortableField(frame.ciphertext, encoding);
+  if (nonce.length !== 12 || sealed.length < 16) throw new Error("Invalid portable vault envelope.");
+  const sourceKey = encodedSourceKey.toString("ascii").trim();
+  const decoded = decodePortableField(sourceKey, sourceKey.length === 64 ? "hex" : "base64url");
+  let plaintext: Buffer | undefined;
+  let clear: Buffer;
+  try {
+    if (decoded.length !== 32) throw new Error("Invalid independent owner key.");
+    const cipher = createDecipheriv("aes-256-gcm", decoded, nonce);
+    cipher.setAAD(Buffer.from(frame.format!, "ascii"));
+    cipher.setAuthTag(sealed.subarray(-16));
+    plaintext = cipher.update(sealed.subarray(0, -16));
+    clear = Buffer.concat([plaintext, cipher.final()]);
+  } catch {
+    throw new Error("The portable vault could not be unlocked with the supplied owner key.");
+  } finally {
+    plaintext?.fill(0);
+    decoded.fill(0);
+  }
+
+  try {
+    const source = JSON.parse(clear.toString("utf8"));
+    if (!source || typeof source !== "object" || Array.isArray(source)) throw new Error("Invalid portable vault bindings.");
+    const bindings = Object.entries(source);
+    if (services.size !== bindings.length) throw new Error("An explicit service mapping is required for every credential.");
+    const credentials = bindings.map(([id, input]) => {
+      const entry = input as { destination: string; purpose: string; secret: string; issuer_destinations?: string[] };
+      if (!entry || !/^[A-Za-z0-9._-]{1,128}$/.test(id) ||
+          Object.keys(entry).some(key => !["destination", "purpose", "secret", "issuer_destinations"].includes(key)) ||
+          typeof entry.secret !== "string" || entry.secret.length > 64 * 1024 || /[\u0000\r\n]/u.test(entry.secret) ||
+          typeof entry.destination !== "string" || /\s|\?/u.test(entry.destination) ||
+          (entry.issuer_destinations !== undefined && (!Array.isArray(entry.issuer_destinations) ||
+            entry.issuer_destinations.some(destination => typeof destination !== "string" || /\s|\?/u.test(destination))))) {
+        throw new Error("Invalid portable vault binding.");
+      }
+      const service = services.get(id);
+      const purpose = portablePurposes.get(entry.purpose);
+      if (!service || !purpose) throw new Error("The portable vault contains an unsupported service or purpose mapping.");
+      return normalizeCredential({ id, ...entry, service, purpose });
+    });
+    await saveImportedVault(root, await encrypt(credentials, passphrase));
+  } finally {
+    clear.fill(0);
+  }
 }
 
 export async function verifyEnvironmentBindings(
